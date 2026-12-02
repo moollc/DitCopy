@@ -43,6 +43,51 @@ test("ETA: Learning, a range in the right unit, finishing, done", () => {
   assert.strictEqual(V.etaView(job({ estimate: null })).text, "—");
 });
 
+const copyAndVerify = {
+  status: "range",
+  phase: "copying",
+  rangeSeconds: { low: 90, high: 125 },
+  phaseEstimates: {
+    copying: { seconds: 30, rangeSeconds: { low: 25, high: 35 } },
+    verifying_destination: { seconds: 75, rangeSeconds: { low: 60, high: 85 } },
+  },
+};
+
+test("the current copy or verify range leads, with both remaining times in the note", () => {
+  const note = "Remaining · Copy 25–35 sec · Verify 60–85 sec";
+  assert.deepStrictEqual(V.etaView(job({ estimate: copyAndVerify })), { text: "Copy 25–35 sec", note });
+  const estimate = { ...copyAndVerify, phase: "verifying_destination" };
+  assert.deepStrictEqual(V.etaView(job({ estimate })), { text: "Verify 60–85 sec", note });
+});
+
+test("phase ETA distinguishes unmeasured, finished and suspended work", () => {
+  const learning = {
+    ...copyAndVerify,
+    status: "learning",
+    rangeSeconds: null,
+    phaseEstimates: { ...copyAndVerify.phaseEstimates, verifying_destination: { seconds: null, rangeSeconds: null } },
+  };
+  assert.deepStrictEqual(V.etaView(job({ estimate: learning })), {
+    text: "Copy 25–35 sec", note: "Remaining · Copy 25–35 sec · Verify learning",
+  });
+  const verifying = {
+    ...copyAndVerify,
+    phase: "verifying_destination",
+    phaseEstimates: { ...copyAndVerify.phaseEstimates, copying: { seconds: 0, rangeSeconds: null } },
+  };
+  assert.deepStrictEqual(V.etaView(job({ estimate: verifying })), {
+    text: "Verify 60–85 sec", note: "Remaining · Copy 0 sec · Verify 60–85 sec",
+  });
+  for (const [status, label, text] of [
+    ["waiting", "Waiting for device progress; estimate suspended", "Waiting for device progress; estimate suspended"],
+    ["finishing", "Finishing reports…", "Finishing"],
+    ["complete", "Complete", "Done"],
+  ]) {
+    const estimate = { ...verifying, status, label };
+    assert.deepStrictEqual(V.etaView(job({ estimate, status: status === "complete" ? "done" : "running" })), { text, note: "" });
+  }
+});
+
 test("a range never collapses to a single time", () => {
   assert.notStrictEqual(V.fmtRange(60, 61).split("–")[0], V.fmtRange(60, 61).split("–")[1]);
   assert.strictEqual(V.fmtRange(100, 101), "2–3 min");

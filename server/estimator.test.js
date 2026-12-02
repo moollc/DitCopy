@@ -114,3 +114,89 @@ test("recent byte deltas detect sustained change despite a stale cumulative phas
  for(let t=10000;t<=20000;t+=1000)events.push(progress("copying",300+(t-9000)/1000*10,50,t,{workRatesBps:{copying:50*M}}));
  const changed=estimate(job(events));assert.equal(changed.relearningReason,"sustained performance change");assert.equal(changed.phaseRatesBps.copying,10*M);
 });
+
+test("file-aware copy and verify ETAs exclude warm-up and price mixed jobs separately", () => {
+  const event = { ...start(220000, 220000), work_copy_files: 242000, work_verify_files: 242000,
+    work_small_files_by_phase: { copying: 241000, verifying_destination: 241000 } };
+  const events = [event];
+  const current = job(events);
+  const sample = (t, copying, verifying_destination) => {
+    events.push({ type: "progress", elapsedMonotonicMs: t, workTimingByPhase: { copying, verifying_destination } });
+    return estimate(current);
+  };
+  const initialBurst = { bytes: 1800 * M, files: 8, elapsedMs: 1000, largeBytes: 1800 * M, largeFiles: 8, largeElapsedMs: 1000 };
+  assert.equal(sample(1000, initialBurst, initialBurst).status, "learning");
+  const warm = { ...initialBurst };
+  const reading = (streamBps, filesPerSec, k) => {
+    const largeElapsedMs = k * 2000, smallElapsedMs = k * 3000;
+    const smallFiles = filesPerSec * smallElapsedMs / 1000, smallBytes = smallFiles * 4096;
+    return {
+      bytes: warm.bytes + streamBps * largeElapsedMs / 1000 + smallBytes,
+      elapsedMs: warm.elapsedMs + largeElapsedMs + smallElapsedMs + smallBytes * 1000 / streamBps,
+      files: warm.files + smallFiles + k * 2,
+      largeBytes: warm.largeBytes + streamBps * largeElapsedMs / 1000,
+      largeFiles: warm.largeFiles + k * 2,
+      largeElapsedMs: warm.largeElapsedMs + largeElapsedMs,
+    };
+  };
+  for (let k = 1; k <= 20; k++) sample(k * 10000 + 1000, reading(740 * M, 26, k), reading(430 * M, 44, k));
+  const eta = estimate(current);
+  assert.equal(eta.status, "range");
+  assert.equal(eta.phaseRatesBps.copying, 740 * M);
+  assert.equal(eta.phaseRatesBps.verifying_destination, 430 * M);
+  assert(Math.abs(eta.phaseRatesFps.copying - 26) < 0.001);
+  assert(Math.abs(eta.phaseRatesFps.verifying_destination - 44) < 0.001);
+  const copy = eta.phaseEstimates.copying.seconds;
+  const verify = eta.phaseEstimates.verifying_destination.seconds;
+  assert(copy > 2.5 * 3600);
+  assert(verify > 1.5 * 3600 && verify < copy);
+  assert.equal(copy, eta.remainingByPhase.copying / eta.phaseRatesBps.copying
+    + eta.remainingFilesByPhase.copying / eta.phaseRatesFps.copying);
+  assert(Math.abs(eta.rangeSeconds.low - (copy + verify)) <= 300);
+  assert(Math.abs(eta.rangeSeconds.high - (copy + verify)) <= 300);
+});
+
+test("zero-byte trees learn ETA from file completions after the time warm-up", () => {
+  const events = [{ ...start(0, 0), work_copy_files: 40000, work_small_files_by_phase: { copying: 40000 } }];
+  const current = job(events);
+  const sample = (elapsedMs, files) => {
+    events.push({ type: "progress", elapsedMonotonicMs: elapsedMs, workTimingByPhase: { copying: { elapsedMs, files } } });
+    return estimate(current);
+  };
+  assert.equal(sample(9000, 2000).status, "learning");
+  assert.equal(sample(10000, 2026).status, "learning");
+  const eta = sample(12000, 2078);
+  assert.equal(eta.phaseRatesFps.copying, 26);
+  assert.equal(eta.phaseEstimates.copying.seconds, (40000 - 2078) / 26);
+  events.push({ type: "heartbeat", elapsedMonotonicMs: 18000 });
+  assert.equal(estimate(current).status, "waiting");
+  assert.equal(sample(19000, 2104).status, "learning");
+});
+
+
+test("resume ETA prices revalidation and adds copy work only after a checkpoint entry fails", () => {
+  const count = 5000, bytesPerFile = 4096;
+  const events = [{ ...start(0, 0), work_copy_files: 0, work_resume_files: count,
+    work_resume_bytes: count * bytesPerFile * 2, work_small_files_by_phase: { resume_validation: count } }];
+  const running = job(events);
+  const resume = (files, elapsedMs, unreadBytes = 0) => ({
+    bytes: files * bytesPerFile * 2 - unreadBytes, files, elapsedMs, unreadBytes,
+  });
+  events.push({ type: "progress", elapsedMonotonicMs: 11000, workTimingByPhase: { resume_validation: resume(1000, 11000) } });
+  assert.equal(estimate(running).remainingFilesByPhase.resume_validation, 4000);
+  events.push({ type: "progress", elapsedMonotonicMs: 12500, workTimingByPhase: { resume_validation: resume(1200, 12500) } });
+  const measured = estimate(running);
+  assert.equal(measured.status, "range");
+  assert.equal(measured.phase, "resume_validation");
+  assert.equal(measured.remainingByPhase.copying, 0);
+  assert.equal(measured.remainingByPhase.resume_validation, 3800 * bytesPerFile * 2);
+  events.push({ type: "progress", elapsedMonotonicMs: 14000, workTimingByPhase: {
+    resume_validation: resume(1201, 14000, bytesPerFile * 2),
+    copying: { addedBytes: bytesPerFile, addedFiles: 1, addedSmallFiles: 1 },
+    verifying_destination: { addedBytes: bytesPerFile, addedFiles: 1, addedSmallFiles: 1 },
+  } });
+  const fallback = estimate(running);
+  assert.equal(fallback.remainingByPhase.resume_validation, 3799 * bytesPerFile * 2);
+  assert.equal(fallback.remainingByPhase.copying, bytesPerFile);
+  assert.equal(fallback.remainingByPhase.verifying_destination, bytesPerFile);
+});

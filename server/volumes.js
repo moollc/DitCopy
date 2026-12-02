@@ -60,10 +60,10 @@ function isVolumeUuidIdentity(identity) {
 function diskutilUuidForMount(mount, { refresh = false, run = execFile, device = "" } = {}) {
   const now = Date.now();
   const cached = diskutilCache.get(mount);
-  if (cached && (cached.pending || (!refresh && cached.expiresAt > now))) return cached.promise;
+  if (cached?.device === device && (cached.pending || (!refresh && cached.expiresAt > now))) return cached.promise;
   let resolveResult;
   const promise = new Promise((resolve) => { resolveResult = resolve; });
-  const record = { expiresAt: now + DISKUTIL_CACHE_MS, pending: true, promise };
+  const record = { device, expiresAt: now + DISKUTIL_CACHE_MS, pending: true, promise };
   diskutilCache.set(mount, record);
   const key = `${mount}|${device}`;
   const finish = (uuid) => {
@@ -99,6 +99,7 @@ async function loadDf({ refresh = false } = {}) {
     const uuids = await platform.loadLinuxUuids();
     return entries.map((row) => ({ ...row, volumeUuid: uuids.get(row.mount) || null }));
   }
+  for (const key of [...diskutilCache.keys()]) if (!mounts.includes(key)) diskutilCache.delete(key); // a drive that is gone is forgotten
   const deviceOf = new Map(entries.map((row) => [row.mount, row.filesystem]));
   const live = new Set(mounts.map((mount) => `${mount}|${deviceOf.get(mount)}`));
   for (const key of [...lastGoodUuid.keys()]) if (!live.has(key)) lastGoodUuid.delete(key);
@@ -107,23 +108,35 @@ async function loadDf({ refresh = false } = {}) {
   return entries.map((row) => ({ ...row, volumeUuid: byMount.get(row.mount) || null }));
 }
 
-/** The row whose mount is the longest prefix of the path. */
-function mountFor(entries, real) {
-  let best = null;
+const STARTUP_MOUNTS = platform.startupMounts();
+
+/** Equally specific rows are kept so binding can refuse an ambiguous mount. */
+function mountCandidates(entries, real) {
+  let best = [];
   for (const row of entries) {
-    const hit = platform.insideMount(real, row.mount);
-    if (hit && (!best || row.mount.length > best.mount.length)) best = row;
+    if (!platform.insideMount(real, row.mount)) continue;
+    const length = row.mount.normalize("NFC").length;
+    const bestLength = best[0]?.mount.normalize("NFC").length || 0;
+    if (length > bestLength) best = [row];
+    else if (length === bestLength) best.push(row);
   }
-  // A path on an external drive must never be matched to the startup disk just because its own drive was not found (an odd
-  // name, a different spelling of an accent). That made an SD card look like the OS drive. Look again loosely, and if the drive
-  // still cannot be found, say "unknown" (null), never "startup disk".
   const external = platform.externalMountOf(real);
-  if (external && (!best || platform.startupMounts().has(best.mount))) {
+  if (external && (!best.length || STARTUP_MOUNTS.has(best[0].mount))) {
     const loose = (p) => String(p).normalize("NFC").trimEnd().toLowerCase();
-    const wanted = loose(external);
-    return entries.find((row) => loose(row.mount) === wanted) || null;
+    return entries.filter((row) => loose(row.mount) === loose(external));
   }
   return best;
+}
+
+/** The row whose mount is the longest unambiguous prefix of the path. */
+function mountFor(entries, real) {
+  return uniqueMount(mountCandidates(entries, real));
+}
+
+function uniqueMount(candidates) {
+  const first = candidates[0];
+  return first && candidates.every((row) => row.mount === first.mount && row.filesystem === first.filesystem && row.volumeUuid === first.volumeUuid)
+    ? first : null;
 }
 
 /** A df disk prefix is only a hint; it does not prove shared physical media. */
@@ -170,8 +183,6 @@ function captureBindings(paths, savedBindings, entries) {
     }];
   });
 }
-
-const STARTUP_MOUNTS = platform.startupMounts();
 
 function realOrSame(p) {
   try {
@@ -453,11 +464,47 @@ function volumeNameOf(real) {
   return mount ? path.basename(mount) || mount : "the startup disk";
 }
 
+/** Fill only missing identities; an explicit identity must still pass validation. */
+function jobBindings(paths, savedBindings, entries, autoBindVolumes) {
+  const bindings = new Map((savedBindings || []).filter((b) => b && b.path)
+    .map((b) => [String(b.path), b]));
+  const errors = [];
+  for (const p of paths) {
+    const external = platform.externalMountOf(path.resolve(p.input)) || platform.externalMountOf(p.resolved);
+    const candidates = mountCandidates(entries, p.ancestor);
+    const row = uniqueMount(candidates);
+    const identity = volumeIdentity(row?.volumeUuid);
+    const old = bindings.get(p.input);
+    const startup = row && STARTUP_MOUNTS.has(row.mount);
+    const duplicateId = identity && entries.some((other) => volumeIdentity(other.volumeUuid) === identity &&
+      !(platform.insideMount(other.mount, row.mount) && platform.insideMount(row.mount, other.mount)));
+    if ((!row && candidates.length > 1) || (duplicateId && (external || old || !startup))) {
+      errors.push(`Volume identity is ambiguous for ${p.input}; choose a uniquely identified mounted drive`);
+    } else if (old && !isVolumeUuidIdentity(old.identity)) {
+      errors.push(`Saved drive identity for ${p.input} has no volume UUID; choose the drive again before starting or resuming`);
+    } else if (old && (identity !== old.identity || (external && startup))) {
+      errors.push(`Selected volume changed or is unavailable for ${p.input}; choose it again`);
+    } else if (!old && autoBindVolumes && row && !startup && isVolumeUuidIdentity(identity) && fs.existsSync(row.mount)) {
+      bindings.set(p.input, { path: p.input, identity, root: row.mount, name: path.basename(row.mount) });
+    } else if (!old && (external || (autoBindVolumes && row && !startup))) {
+      const reason = external && startup && fs.existsSync(external) ? "Volume points to the startup disk" : "Volume identity is missing";
+      errors.push(`${reason} for ${p.input}; open the job on the page and choose the drives once to save their bindings`);
+    }
+  }
+  return { volumeBindings: [...bindings.values()], errors };
+}
+
+/** Capture identities for saved drafts while leaving full job validation to check/run. */
+function bindJobVolumes(fields, entries) {
+  const paths = [...(fields.src || []), ...(fields.dest || [])].map(resolvePath);
+  return jobBindings(paths, fields.volumeBindings, entries, true).volumeBindings;
+}
+
 /**
  * The source/destination rules. Returns every problem found, never throws.
  * fields: { src, dest, mode, diskMode }; entries: parsed df rows (for physical disks).
  */
-function validateJob(fields, { appDir, entries = [], startupDevs: startupOverride, requireVolumeBindings = false, devForPath = (p) => resolvePath(p).dev } = {}) {
+function validateJob(fields, { appDir, entries = [], startupDevs: startupOverride, autoBindVolumes = false, devForPath = (p) => resolvePath(p).dev } = {}) {
   const errors = [];
   const warnings = [];
   const src = (fields.src || []).map((p) => ({ ...resolvePath(p), dev: devForPath(p) }));
@@ -477,16 +524,8 @@ function validateJob(fields, { appDir, entries = [], startupDevs: startupOverrid
     const row = mountFor(entries, r.ancestor);
     return row ? diskKey(row.filesystem) : null;
   };
-  const bindings = new Map((fields.volumeBindings || []).map((b) => [String(b.path), String(b.identity)]));
-  for (const p of [...src, ...dest]) {
-    const current = identityForPath(p.input, entries);
-    const old = bindings.get(p.input);
-    if (old && !isVolumeUuidIdentity(old)) errors.push(`Saved drive identity for ${p.input} has no volume UUID; choose the drive again before starting or resuming`);
-    else if (old && current !== old) errors.push(`Selected volume changed or is unavailable for ${p.input}; choose it again`);
-    else if (platform.externalMountOf(p.input) && !old) {
-      errors.push(`Volume identity is missing for ${p.input}; open the job on the page and choose the drives once to save their bindings`);
-    }
-  }
+  const identityCheck = jobBindings([...src, ...dest], fields.volumeBindings, entries, autoBindVolumes);
+  errors.push(...identityCheck.errors);
 
   for (const s of src) {
     if (!s.exists) {
@@ -553,7 +592,7 @@ function validateJob(fields, { appDir, entries = [], startupDevs: startupOverrid
       }
     }
   }
-  return { errors, warnings, src, dest };
+  return { errors, warnings, src, dest, volumeBindings: identityCheck.volumeBindings };
 }
 
 /** Start-path checks shared by HTTP and MCP before either route launches the engine. */
@@ -563,10 +602,10 @@ function validateStart(fields, options = {}) {
   if (!Array.isArray(fields.src) || !fields.src.filter(Boolean).length || !Array.isArray(fields.dest) || !fields.dest.filter(Boolean).length) {
     errors.push("src and dest required (non-empty arrays)");
   }
-  if (!JOB_MODES.includes(fields.mode || "force")) {
+  if (!JOB_MODES.includes(fields.mode || "noexist")) {
     errors.push(`mode must be one of ${JOB_MODES.join(", ")}`);
   }
-  if (DESTRUCTIVE_MODES.has(fields.mode || "force") && !fields.confirm) {
+  if (DESTRUCTIVE_MODES.has(fields.mode || "noexist") && !fields.confirm) {
     errors.push(`mode ${fields.mode} requires confirm: true`);
   }
   return { ...result, errors: [...errors, ...result.errors] };
@@ -606,6 +645,7 @@ function spaceCheck(destResolved, scan, entries) {
 }
 
 module.exports = {
+  bindJobVolumes,
   parseDf,
   parseDiskutilUuid,
   volumeIdentity,

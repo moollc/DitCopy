@@ -5,22 +5,22 @@ mod filters;
 mod hash;
 mod probe;
 
-use anyhow::Result;
-use checkpoint::Checkpoint;
+use checkpoint::{Checkpoint, CheckpointJournal, CompletedEntry};
 use clap::{Parser, Subcommand};
 use copy::{
-    CopyMode, CopyOptions, DiskMode, FileOutcome, PlannedFile, SpeedMode, collect_files,
-    copy_one_file, dest_path, should_skip, sync_delete_extras,
+    CopyMode, CopyOptions, DiskMode, FileOutcome, PlannedFile, SMALL_BATCH_FILES, SpeedMode,
+    collect_files, copy_one_file, copy_small_batch, dest_path, planned_work, small_batch_len,
+    sync_delete_extras,
 };
-use events::{Phase, emit, emit_progress};
+use events::{Phase, WorkPlan, emit, emit_progress};
 use filters::{Filters, rel_forward};
 use hash::{HashAlgo, hash_file, hash_file_phase_at};
 use serde::Serialize;
-use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use std::time::UNIX_EPOCH;
 
@@ -60,12 +60,16 @@ struct CopyArgs {
     #[arg(long = "dest")]
     dest: Vec<PathBuf>,
 
-    #[arg(long, value_enum, default_value_t = CopyMode::Force)]
+    #[arg(long, value_enum, default_value_t = CopyMode::Noexist)]
     mode: CopyMode,
 
     /// After write, re-read dest and compare hash (default true; pass --verify=false to disable)
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     verify: bool,
+
+    /// Copy and verify files smaller than 16 MiB in a bounded worker pool
+    #[arg(long)]
+    parallel_small: bool,
 
     /// Re-hash source and each dest after write; both must match streaming hash
     #[arg(long, default_value_t = false)]
@@ -126,7 +130,7 @@ struct CopyArgs {
     #[arg(long)]
     job_id: Option<String>,
 
-    /// Write/update checkpoint JSON after each successful file
+    /// Journal completed files and compact the checkpoint on exit
     #[arg(long)]
     checkpoint: Option<PathBuf>,
 
@@ -153,6 +157,10 @@ struct VerifyArgs {
     #[arg(long, default_value_t = false)]
     nonstop: bool,
 
+    /// Verify files smaller than 16 MiB in a bounded worker pool
+    #[arg(long)]
+    parallel_small: bool,
+
     #[arg(long)]
     job_id: Option<String>,
 }
@@ -177,9 +185,21 @@ struct EventStart {
     work_read_bytes: u64,
     work_recheck_bytes: u64,
     work_verify_bytes: u64,
+    #[serde(skip_serializing_if = "is_zero")]
+    work_resume_bytes: u64,
     work_files: u64,
+    work_copy_files: u64,
+    work_recheck_files: u64,
+    work_verify_files: u64,
+    #[serde(skip_serializing_if = "is_zero")]
+    work_resume_files: u64,
+    work_small_files_by_phase: BTreeMap<&'static str, u64>,
     mode: String,
     hash_algo: String,
+}
+
+fn is_zero(value: &u64) -> bool {
+    *value == 0
 }
 
 #[derive(Serialize)]
@@ -251,13 +271,6 @@ fn process_copy(args: CopyArgs) -> ExitCode {
         return ExitCode::from(2);
     }
 
-    for path in args.checkpoint.iter().chain(args.resume_checkpoint.iter()) {
-        if let Err(e) = Checkpoint::clean_stale_temps(path) {
-            emit_error(format!("checkpoint temp cleanup: {e:#}"));
-            return ExitCode::from(1);
-        }
-    }
-
     if args.mode != CopyMode::Delete && args.dest.is_empty() {
         emit_error("at least one --dest is required (except delete mode)");
         return ExitCode::from(1);
@@ -299,101 +312,18 @@ fn process_copy(args: CopyArgs) -> ExitCode {
         }
     }
 
-    let mut checkpoint = if let Some(path) = &args.checkpoint {
-        match Checkpoint::load(path) {
-            Ok(cp) => cp,
-            Err(e) => {
-                emit_error(format!("{e:#}"));
-                return ExitCode::from(1);
-            }
-        }
-    } else {
-        Checkpoint::default()
-    };
-
-    if let Some(path) = &args.checkpoint
-        && !path.exists()
-        && let Err(e) = checkpoint.save(path)
+    let mut checkpoint = match args
+        .checkpoint
+        .as_deref()
+        .map(CheckpointJournal::open)
+        .transpose()
     {
-        emit_error(format!("checkpoint initialize: {e:#}"));
-        return ExitCode::from(1);
-    }
-
-    let total_bytes: u64 = files.iter().map(|f| f.size).sum();
-    let mut work_copy_bytes = 0u64;
-    // Streaming reads are included in each copying pass, not a separate phase.
-    let work_read_bytes = 0u64;
-    let mut work_recheck_bytes = 0u64;
-    let mut work_verify_bytes = 0u64;
-    let mut work_files = 0u64;
-    for planned in &files {
-        let current = rel_forward(&planned.rel);
-        let src_mtime = std::fs::metadata(&planned.src)
-            .ok()
-            .and_then(|m| m.modified().ok());
-        if filters.check(&current, planned.size, src_mtime).is_err() {
-            continue;
+        Ok(journal) => journal,
+        Err(e) => {
+            emit_error(format!("checkpoint initialize: {e:#}"));
+            return ExitCode::from(1);
         }
-        let src_mtime_secs = src_mtime
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| d.as_secs());
-        let active_destinations = if args.mode == CopyMode::VerifyOnly {
-            args.dest.len()
-        } else {
-            args.dest
-                .iter()
-                .filter(|root| {
-                    !should_skip(
-                        args.mode,
-                        &dest_path(root, &planned.rel),
-                        planned.size,
-                        src_mtime_secs,
-                    )
-                })
-                .count()
-        };
-        if active_destinations == 0 || args.mode == CopyMode::Delete {
-            continue;
-        }
-        if args.mode == CopyMode::VerifyOnly {
-            work_recheck_bytes = work_recheck_bytes.saturating_add(planned.size);
-            work_verify_bytes = work_verify_bytes
-                .saturating_add(planned.size.saturating_mul(active_destinations as u64));
-        } else {
-            if args.disk_mode == DiskMode::Same {
-                work_copy_bytes = work_copy_bytes
-                    .saturating_add(planned.size.saturating_mul(active_destinations as u64));
-            } else {
-                work_copy_bytes = work_copy_bytes.saturating_add(planned.size);
-            }
-            if args.perfect_verify {
-                work_recheck_bytes = work_recheck_bytes.saturating_add(planned.size);
-            }
-            if args.verify || args.perfect_verify {
-                work_verify_bytes = work_verify_bytes
-                    .saturating_add(planned.size.saturating_mul(active_destinations as u64));
-            }
-        }
-        work_files += 1;
-    }
-    let work_bytes = work_copy_bytes
-        .saturating_add(work_read_bytes)
-        .saturating_add(work_recheck_bytes)
-        .saturating_add(work_verify_bytes);
-    emit(&EventStart {
-        type_: "start",
-        job_id: args.job_id.clone().expect("job identifier initialised"),
-        files: files.len() as u64,
-        bytes: total_bytes,
-        work_bytes,
-        work_copy_bytes,
-        work_read_bytes,
-        work_recheck_bytes,
-        work_verify_bytes,
-        work_files,
-        mode: args.mode.as_str().to_string(),
-        hash_algo: args.hash.as_str().to_string(),
-    });
+    };
 
     let mut stats = JobStats {
         copied_files: 0,
@@ -402,13 +332,14 @@ fn process_copy(args: CopyArgs) -> ExitCode {
         bytes: 0,
     };
 
-    let failures = RefCell::new(BTreeMap::new());
+    let failures = Mutex::new(BTreeMap::new());
     let mut aborted = false;
     let opts = CopyOptions {
-        runtime: std::rc::Rc::new(RefCell::new(copy::CopyRuntime::default())),
+        runtime: Arc::new(Mutex::new(copy::CopyRuntime::default())),
         writer_buffer_mib: args.writer_buffer_mib,
         writer_total_buffer_mib: args.writer_total_buffer_mib,
         nonstop: args.nonstop,
+        local_failures: false,
         failures: &failures,
         mode: args.mode,
         dests: &args.dest,
@@ -422,18 +353,75 @@ fn process_copy(args: CopyArgs) -> ExitCode {
         cooldown_drop_percent: args.cooldown_drop_percent,
     };
 
+    let mut work = BTreeMap::<_, WorkPlan>::new();
+    let mut work_files = 0;
+    for planned in &files {
+        let current = rel_forward(&planned.rel);
+        let mtime = fs::metadata(&planned.src)
+            .ok()
+            .and_then(|meta| meta.modified().ok());
+        if filters.check(&current, planned.size, mtime).is_err() {
+            continue;
+        }
+        if resume.entry(&current).is_some() {
+            work.entry("resume_validation")
+                .or_default()
+                .add(WorkPlan::new(
+                    resume_bytes(planned.size, args.dest.len()),
+                    1,
+                ));
+            work_files += 1;
+        } else {
+            let mut phases = planned_work(planned, &opts, mtime_secs(mtime)).peekable();
+            work_files += u64::from(phases.peek().is_some());
+            for (phase, plan) in phases {
+                work.entry(phase).or_default().add(plan);
+            }
+        }
+    }
+    let bytes = |phase| work.get(phase).map_or(0, |plan| plan.bytes);
+    let count = |phase| work.get(phase).map_or(0, |plan| plan.files);
+    emit(&EventStart {
+        type_: "start",
+        job_id: args.job_id.clone().expect("job identifier initialised"),
+        files: files.len() as u64,
+        bytes: files.iter().map(|file| file.size).sum(),
+        work_bytes: work
+            .values()
+            .fold(0u64, |sum, plan| sum.saturating_add(plan.bytes)),
+        work_copy_bytes: bytes("copying"),
+        work_read_bytes: 0,
+        work_recheck_bytes: bytes("rechecking_source"),
+        work_verify_bytes: bytes("verifying_destination"),
+        work_resume_bytes: bytes("resume_validation"),
+        work_files,
+        work_copy_files: count("copying"),
+        work_recheck_files: count("rechecking_source"),
+        work_verify_files: count("verifying_destination"),
+        work_resume_files: count("resume_validation"),
+        work_small_files_by_phase: work
+            .into_iter()
+            .filter_map(|(phase, plan)| (plan.small_files > 0).then_some((phase, plan.small_files)))
+            .collect(),
+        mode: args.mode.as_str().to_string(),
+        hash_algo: args.hash.as_str().to_string(),
+    });
+
     // Rel paths that pass filters (used as sync source-of-truth)
     let mut sync_planned: Vec<&PlannedFile> = Vec::new();
 
     let mut boundary_state: Option<&str> = None;
-    for planned in &files {
-        if let Some(request) = read_control(args.control_file.as_deref()) {
+    let mut batch_outcomes = VecDeque::new();
+    let mut resumed_pending = 0;
+    for (index, planned) in files.iter().enumerate() {
+        if batch_outcomes.is_empty()
+            && let Some(request) = read_control(args.control_file.as_deref())
+        {
             let state = if request == "pause" {
                 "paused"
             } else {
                 "stopped"
             };
-            emit(&serde_json::json!({"type":"job_state","state":state}));
             boundary_state = Some(state);
             break;
         }
@@ -449,71 +437,107 @@ fn process_copy(args: CopyArgs) -> ExitCode {
             speed_bps: speed,
         });
 
-        // Filters
-        let src_mtime = std::fs::metadata(&planned.src)
-            .ok()
-            .and_then(|m| m.modified().ok());
-        if let Err(reason) = filters.check(&current, planned.size, src_mtime) {
-            stats.skipped += 1;
-            emit(&EventFile {
-                type_: "file",
-                path: current,
-                bytes: planned.size,
-                hash: String::new(),
-                status: "skipped".into(),
-                error: Some(reason),
-                destinations: None,
-            });
-            continue;
-        }
-        sync_planned.push(planned);
-
         let destination_files: Vec<String> = args
             .dest
             .iter()
             .map(|root| dest_path(root, &planned.rel).to_string_lossy().into_owned())
             .collect();
-        if let Some(entry) = args
-            .resume_checkpoint
-            .as_ref()
-            .and_then(|_| resume.entry(&current))
-        {
-            let total = planned
-                .size
-                .saturating_mul(destination_files.len() as u64 + 1);
-            let phase = Phase::start("resume_validation", Some(&planned.src), None, total);
-            let valid = resume_entry_valid(entry, planned, &destination_files, args.hash, &phase);
-            phase.finish();
-            if valid {
-                let hash = entry.hash.clone();
+        let outcome = if let Some(outcome) = batch_outcomes.pop_front() {
+            sync_planned.push(planned);
+            outcome
+        } else {
+            // Filters
+            let src_mtime = std::fs::metadata(&planned.src)
+                .ok()
+                .and_then(|m| m.modified().ok());
+            if let Err(reason) = filters.check(&current, planned.size, src_mtime) {
                 stats.skipped += 1;
-                checkpoint.mark_done(
-                    &current,
-                    planned.size,
-                    &hash,
-                    source_mtime_ns(&planned.src),
-                    &destination_files,
-                );
-                if let Some(path) = &args.checkpoint
-                    && let Err(e) = checkpoint.save(path)
-                {
-                    stats.errors += 1;
-                    emit_error(format!("checkpoint save: {e:#}"));
-                }
                 emit(&EventFile {
                     type_: "file",
                     path: current,
                     bytes: planned.size,
-                    hash,
-                    status: "verified".into(),
-                    error: Some("resume validation passed".into()),
+                    hash: String::new(),
+                    status: "skipped".into(),
+                    error: Some(reason),
                     destinations: None,
                 });
                 continue;
             }
-        }
 
-        match handle_one(planned, &opts) {
+            sync_planned.push(planned);
+            if let Some(entry) = resume.entry(&current) {
+                let total = resume_bytes(planned.size, args.dest.len());
+                let phase = Phase::start("resume_validation", Some(&planned.src), None, total);
+                let valid =
+                    resume_entry_valid(entry, planned, &destination_files, args.hash, &phase);
+                phase.finish();
+                if valid {
+                    let hash = entry.hash.clone();
+                    stats.skipped += 1;
+                    events::resume_verified(&args.dest, planned.size);
+                    if let Some(journal) = &mut checkpoint {
+                        let result = journal
+                            .record(
+                                current.clone(),
+                                CompletedEntry {
+                                    bytes: planned.size,
+                                    hash: hash.clone(),
+                                    source_mtime_ns: source_mtime_ns(&planned.src),
+                                    destinations: destination_files,
+                                },
+                            )
+                            .and_then(|()| {
+                                resumed_pending += 1;
+                                if resumed_pending >= SMALL_BATCH_FILES {
+                                    resumed_pending = 0;
+                                    journal.flush()?;
+                                }
+                                Ok(())
+                            });
+                        if let Err(e) = result {
+                            emit_error(format!("checkpoint journal: {e:#}"));
+                            stats.errors += 1;
+                            checkpoint = None;
+                            aborted = true;
+                            break;
+                        }
+                    }
+                    emit(&EventFile {
+                        type_: "file",
+                        path: current,
+                        bytes: planned.size,
+                        hash,
+                        status: "verified".into(),
+                        error: Some("resume validation passed".into()),
+                        destinations: None,
+                    });
+                    continue;
+                }
+                events::add_planned_work(planned_work(planned, &opts, mtime_secs(src_mtime)));
+            }
+
+            let batch_len = if args.parallel_small && args.mode != CopyMode::Delete {
+                small_batch_len(&files[index..], &opts, |file| {
+                    let rel = rel_forward(&file.rel);
+                    let mtime = fs::metadata(&file.src)
+                        .ok()
+                        .and_then(|meta| meta.modified().ok());
+                    resume.entry(&rel).is_none() && filters.check(&rel, file.size, mtime).is_ok()
+                })
+            } else {
+                0
+            };
+            if batch_len > 0 {
+                batch_outcomes = copy_small_batch(&files[index..index + batch_len], &opts).into();
+                batch_outcomes
+                    .pop_front()
+                    .expect("non-empty small-file batch")
+            } else {
+                copy_one_file(planned, &opts)
+            }
+        };
+
+        match outcome {
             Ok(FileOutcome::Copied {
                 bytes,
                 hash,
@@ -528,24 +552,24 @@ fn process_copy(args: CopyArgs) -> ExitCode {
                     hash: hash.clone(),
                     status: "copied".into(),
                     error: None,
-                    destinations: Some(destinations.clone()),
+                    destinations: Some(destinations),
                 });
-                if args.checkpoint.is_some() && failures.borrow().is_empty() {
-                    let phase = Phase::start("finalising", Some(&planned.src), None, 0);
-                    let source_mtime = source_mtime_ns(&planned.src);
-                    checkpoint.mark_done(&current, bytes, &hash, source_mtime, &destination_files);
-                    if let Some(path) = &args.checkpoint {
-                        if let Err(e) = checkpoint.save(path) {
-                            stats.errors += 1;
-                            eprintln!("checkpoint save failed: {e:#}");
-                            emit(&serde_json::json!({
-                                "type": "warning", "message": format!("checkpoint save: {e:#}"),
-                                "operation": "checkpoint_save", "path": path,
-                            }));
-                        } else {
-                            phase.finish();
-                        }
-                    }
+                if let Some(journal) = &mut checkpoint
+                    && failures.lock().unwrap().is_empty()
+                    && let Err(e) = journal.record(
+                        current,
+                        CompletedEntry {
+                            bytes,
+                            hash,
+                            source_mtime_ns: source_mtime_ns(&planned.src),
+                            destinations: destination_files,
+                        },
+                    )
+                {
+                    emit_error(format!("checkpoint journal: {e:#}"));
+                    stats.errors += 1;
+                    checkpoint = None;
+                    aborted = true;
                 }
             }
             Ok(FileOutcome::Skipped { bytes, hash }) => {
@@ -604,35 +628,58 @@ fn process_copy(args: CopyArgs) -> ExitCode {
                 });
                 if !args.nonstop || opts.healthy_roots().is_empty() {
                     aborted = true;
-                    break;
                 }
             }
+        }
+
+        if (batch_outcomes.is_empty() || aborted)
+            && let Some(journal) = &mut checkpoint
+        {
+            resumed_pending = 0;
+            if let Err(e) = journal.flush() {
+                emit_error(format!("checkpoint journal: {e:#}"));
+                stats.errors += 1;
+                checkpoint = None;
+                aborted = true;
+            }
+        }
+        if aborted {
+            break;
         }
     }
 
     if boundary_state.is_none()
+        && !aborted
         && let Some(request) = read_control(args.control_file.as_deref())
     {
-        let state = if request == "pause" {
+        boundary_state = Some(if request == "pause" {
             "paused"
         } else {
             "stopped"
-        };
-        emit(&serde_json::json!({"type":"job_state","state":state}));
-        boundary_state = Some(state);
+        });
+    }
+    let finalising = Phase::start("finalising", None, None, 0);
+    if let Some(journal) = checkpoint
+        && let Err(e) = journal.finish()
+    {
+        emit_error(format!("checkpoint compact: {e:#}"));
+        stats.errors += 1;
+        aborted = true;
     }
     let files_finished = stats.copied_files + stats.skipped >= files.len() as u64;
     if let Some(state) = boundary_state
         && !files_finished
+        && !aborted
     {
-        eprintln!("ditcopy: stopped at file boundary ({})", state);
+        finalising.finish();
+        emit(&serde_json::json!({"type":"job_state","state":state}));
+        eprintln!("ditcopy: stopped at file boundary ({state})");
         return ExitCode::SUCCESS;
     }
 
-    let finalising = Phase::start("finalising", None, None, 0);
     let errors_before_finalising = stats.errors;
     // Sync: delete dest extras not in filtered source tree
-    if args.mode == CopyMode::Sync && stats.errors == 0 {
+    if args.mode == CopyMode::Sync && stats.errors == 0 && !aborted && files_finished {
         let owned: Vec<PlannedFile> = sync_planned
             .iter()
             .map(|p| PlannedFile {
@@ -674,7 +721,7 @@ fn process_copy(args: CopyArgs) -> ExitCode {
     } else {
         Vec::new()
     };
-    stats.errors += failures.borrow().len() as u64;
+    stats.errors += failures.lock().unwrap().len() as u64;
     let ok = stats.errors == 0;
     emit(&EventDone {
         type_: "done",
@@ -685,7 +732,7 @@ fn process_copy(args: CopyArgs) -> ExitCode {
         bytes: stats.bytes,
         elapsed_ms: started.elapsed().as_millis() as u64,
         source_errors,
-        failed_destinations: failures.borrow().clone(),
+        failed_destinations: failures.lock().unwrap().clone(),
         completed_destinations,
     });
 
@@ -703,6 +750,14 @@ fn process_copy(args: CopyArgs) -> ExitCode {
     } else {
         ExitCode::from(1)
     }
+}
+
+fn mtime_secs(time: Option<std::time::SystemTime>) -> Option<u64> {
+    Some(time?.duration_since(UNIX_EPOCH).ok()?.as_secs())
+}
+
+fn resume_bytes(size: u64, targets: usize) -> u64 {
+    size.saturating_mul(targets as u64 + 1)
 }
 
 fn source_mtime_ns(path: &std::path::Path) -> Option<u128> {
@@ -778,16 +833,13 @@ fn read_control(path: Option<&std::path::Path>) -> Option<String> {
     }
 }
 
-fn handle_one(planned: &PlannedFile, opts: &CopyOptions<'_>) -> Result<FileOutcome> {
-    copy_one_file(planned, opts)
-}
-
 fn process_verify(args: VerifyArgs) -> ExitCode {
     process_copy(CopyArgs {
         src: args.src,
         dest: args.dest,
         mode: CopyMode::VerifyOnly,
         verify: true,
+        parallel_small: args.parallel_small,
         perfect_verify: false,
         hash: args.hash,
         include: None,

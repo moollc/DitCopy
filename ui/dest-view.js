@@ -37,11 +37,36 @@
     return `${a}–${b} h`;
   }
 
+  const ETA_PHASE_NAMES = {
+    copying: "Copy",
+    verifying_destination: "Verify",
+    reading_source: "Source read",
+    rechecking_source: "Source recheck",
+    resume_validation: "Resume check",
+  };
+
+  function remainingPhaseText(phase, estimate) {
+    const r = estimate.rangeSeconds;
+    const time = r ? fmtRange(r.low, r.high) : estimate.seconds === 0 ? "0 sec" : "learning";
+    return `${ETA_PHASE_NAMES[phase]} ${time}`;
+  }
+
   /** The job ETA as shown: a range, Learning, or the plain state. Never a precise time. */
   function etaView(job) {
     const est = job && job.estimate;
     if (!est) return { text: "—", note: "" };
-    const note = est.phase && PHASE_NAMES[est.phase] ? `now: ${PHASE_NAMES[est.phase]}` : "";
+    const currentNote = est.phase && PHASE_NAMES[est.phase] ? `now: ${PHASE_NAMES[est.phase]}` : "";
+    const phases = est.phaseEstimates || {};
+    const current = phases[est.phase];
+    const remaining = ["copying", "verifying_destination"]
+      .filter((phase) => phases[phase])
+      .map((phase) => remainingPhaseText(phase, phases[phase]));
+    const breakdown = remaining.length ? `Remaining · ${remaining.join(" · ")}` : "";
+    const note = [currentNote, breakdown].filter(Boolean).join(" · ");
+    // A phase can have a range while the whole job is still learning another phase's rate.
+    if (["range", "learning"].includes(est.status) && current?.rangeSeconds && ETA_PHASE_NAMES[est.phase]) {
+      return { text: remainingPhaseText(est.phase, current), note: breakdown };
+    }
     switch (est.status) {
       case "range": {
         const r = est.rangeSeconds;

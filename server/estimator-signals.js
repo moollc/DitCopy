@@ -1,7 +1,7 @@
 "use strict";
 const fs = require("fs");
 const path = require("path");
-const SETTINGS = ["src", "dest", "mode", "verify", "perfectVerify", "hash", "include", "exclude",
+const SETTINGS = ["src", "dest", "mode", "verify", "perfectVerify", "parallelSmall", "hash", "include", "exclude",
   "minSize", "maxSize", "fromDate", "toDate", "speed", "diskMode", "cascade"];
 function deviceOf(input, stat) {
   let current = path.resolve(input);

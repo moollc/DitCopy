@@ -1,5 +1,7 @@
 "use strict";
 
+const { estimatePhases } = require("./phase-eta");
+
 const PHASES = ["copying", "reading_source", "rechecking_source", "verifying_destination"];
 const MIB = 1024 * 1024;
 const zero = () => Object.fromEntries(PHASES.map(p => [p, 0]));
@@ -16,8 +18,10 @@ function plan(ev) {
 }
 const matchesFile = (absolute, relative) => absolute === relative || (typeof absolute === "string" && absolute.endsWith("/" + relative));
 
-/** Pure replay. Each engine pass has its own monotonic clock and counters. */
+/** Each engine pass has its own monotonic clock and counters. */
 function estimate(job, nowMs = Date.now()) {
+  const phaseEstimate = estimatePhases(job, roundSeconds);
+  if (phaseEstimate) return phaseEstimate;
   const events = Array.isArray(job.events) ? job.events.filter(e => e && typeof e === "object") : [];
   const passes = [];
   let pass = null;

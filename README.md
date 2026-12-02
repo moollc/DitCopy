@@ -88,7 +88,7 @@ Contract flags (the server probes `--help` and only passes flags the binary adve
 ```bash
 ./engine/target/release/ditcopy_engine copy \
   --src PATH --dest PATH \
-  --mode force|noexist|diff|newer|sync|move|delete|verify-only \
+  --mode noexist|force|diff|newer|sync|move|delete|verify-only \
   --verify true|false \
   --perfect-verify \
   --hash xxh3|xxh64|md5|sha256 \
@@ -102,6 +102,8 @@ Contract flags (the server probes `--help` and only passes flags the binary adve
   --checkpoint PATH \
   --resume-checkpoint PATH
 ```
+
+The default mode is `noexist`: a file already at the destination is skipped, never overwritten. Pass `--mode force` (or pick Force overwrite on the page) to overwrite.
 
 Smoke fixtures:
 

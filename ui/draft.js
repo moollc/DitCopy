@@ -35,8 +35,8 @@
       const has = (a) => Array.isArray(a) && a.some(Boolean);
       if (!has(form.src) && !has(form.dest)) return null;
       // a mode that deletes or moves is never restored: it must be chosen again on purpose
-      if (["sync", "move", "delete"].includes(form.mode)) form.mode = "force";
-      return { ...form, name: form.jobName || "" };
+      if (["sync", "move", "delete"].includes(form.mode)) form.mode = "noexist";
+      return { ...form, name: form.jobName || "", parallelSmall: form.parallelSmall !== false };
     } catch {
       return null;
     }

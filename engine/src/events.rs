@@ -12,6 +12,7 @@ static EVENTS: OnceLock<Mutex<Events>> = OnceLock::new();
 const CADENCE: Duration = Duration::from_millis(250);
 const FILE_DETAIL_BYTES: u64 = 8 * 1024 * 1024;
 
+#[derive(Clone)]
 struct Active {
     phase: &'static str,
     file: Option<String>,
@@ -28,7 +29,10 @@ struct DestinationSample {
     bytes: u64,
     elapsed: Duration,
     written: u64,
+    resumed: u64,
     verified: u64,
+    files_written: u64,
+    files_verified: u64,
     current_written: u64,
     current_verified: u64,
     status: &'static str,
@@ -36,9 +40,60 @@ struct DestinationSample {
 }
 
 #[derive(Default)]
+pub struct WorkPlan {
+    pub bytes: u64,
+    pub files: u64,
+    pub small_files: u64,
+}
+
+impl WorkPlan {
+    pub fn new(size: u64, files: u64) -> Self {
+        Self {
+            bytes: size.saturating_mul(files),
+            files,
+            small_files: if size < crate::copy::SMALL_FILE_BYTES {
+                files
+            } else {
+                0
+            },
+        }
+    }
+
+    pub fn add(&mut self, other: Self) {
+        self.bytes = self.bytes.saturating_add(other.bytes);
+        self.files = self.files.saturating_add(other.files);
+        self.small_files = self.small_files.saturating_add(other.small_files);
+    }
+}
+
+#[derive(Default)]
 struct WorkSample {
     bytes: u64,
+    files: u64,
     elapsed: Duration,
+    large_bytes: u64,
+    large_files: u64,
+    large_elapsed: Duration,
+    unread_bytes: u64,
+    added: WorkPlan,
+}
+
+fn work_bucket(phase: &'static str) -> Option<&'static str> {
+    match phase {
+        "preparing_copy" | "finalising_copy" => Some("copying"),
+        "copying"
+        | "reading_source"
+        | "rechecking_source"
+        | "resume_validation"
+        | "verifying_destination" => Some(phase),
+        _ => None,
+    }
+}
+
+impl Active {
+    fn large(&self) -> bool {
+        self.total >= crate::copy::SMALL_FILE_BYTES
+    }
 }
 
 struct Events {
@@ -53,7 +108,9 @@ struct Events {
     destinations: BTreeMap<String, DestinationSample>,
     last_speed_sample: Option<Instant>,
     speed_baselines: BTreeMap<String, (u64, Instant)>,
-    active: Option<Active>,
+    active: BTreeMap<u64, Active>,
+    next_phase_id: u64,
+    work_at: Instant,
     work: BTreeMap<&'static str, WorkSample>,
     #[cfg(test)]
     captured: Vec<Value>,
@@ -73,14 +130,26 @@ impl Events {
             destinations: BTreeMap::new(),
             last_speed_sample: None,
             speed_baselines: BTreeMap::new(),
-            active: None,
+            active: BTreeMap::new(),
+            next_phase_id: 0,
+            work_at: now,
             work: BTreeMap::new(),
             #[cfg(test)]
             captured: Vec::new(),
         }
     }
 
-    fn send(&mut self, mut value: Value, now: Instant) {
+    fn send(&mut self, value: Value, now: Instant) {
+        let active = self.active.values().rev().find(|a| a.visible).cloned();
+        self.send_with_phase(value, now, active.as_ref());
+    }
+
+    fn send_phase(&mut self, id: u64, value: Value, now: Instant) {
+        let active = self.active.get(&id).cloned();
+        self.send_with_phase(value, now, active.as_ref());
+    }
+
+    fn send_with_phase(&mut self, mut value: Value, now: Instant, active: Option<&Active>) {
         if !self.enabled {
             return;
         }
@@ -109,11 +178,14 @@ impl Events {
             "phaseRateBps": null, "phaseElapsedMs": null,
             "status": status, "error": error,
         });
-        if let Some(a) = &self.active {
+        if let Some(a) = active {
             // Hidden small-file work is not promoted by unrelated legacy events.
             if a.visible && value["type"] != "progress" {
                 let elapsed = now.duration_since(a.started);
-                envelope["phase"] = json!(a.phase);
+                envelope["phase"] = json!(match a.phase {
+                    "finalising_copy" | "preparing_copy" => "finalising",
+                    phase => phase,
+                });
                 envelope["fileId"] = json!(a.file);
                 envelope["destinationId"] = json!(a.destination);
                 envelope["bytesDone"] = json!(a.bytes);
@@ -127,13 +199,16 @@ impl Events {
             value["type"].as_str(),
             Some("progress" | "phase" | "phase_progress" | "done")
         ) {
+            self.tick_work(now);
             envelope["destinationStates"] = json!(
                 self.destinations
                     .iter()
                     .map(|(id, s)| json!({
                         "destinationId": id,
-                        "bytesWritten": s.written,
+                        "bytesWritten": s.written.saturating_add(s.resumed),
                         "bytesVerified": s.verified,
+                        "filesCopied": s.files_written,
+                        "filesVerified": s.files_verified,
                         "currentBytesWritten": s.current_written,
                         "currentBytesVerified": s.current_verified,
                         "status": if s.status.is_empty() { "pending" } else { s.status },
@@ -143,36 +218,42 @@ impl Events {
             );
             let mut done = serde_json::Map::new();
             let mut rates = serde_json::Map::new();
+            let mut timings = serde_json::Map::new();
             for (phase, sample) in &self.work {
-                done.insert(phase.to_string(), json!(sample.bytes));
+                let mut bytes = sample.bytes;
+                let mut large_bytes = sample.large_bytes;
+                for active in self.active.values().filter(|a| a.phase == *phase) {
+                    bytes += active.bytes;
+                    if active.large() {
+                        large_bytes += active.bytes;
+                    }
+                }
+                done.insert(phase.to_string(), json!(bytes));
                 if !sample.elapsed.is_zero() && sample.bytes > 0 {
                     rates.insert(
                         phase.to_string(),
                         json!(sample.bytes as f64 / sample.elapsed.as_secs_f64()),
                     );
                 }
-            }
-            if let Some(active) = &self.active
-                && matches!(
-                    active.phase,
-                    "copying"
-                        | "reading_source"
-                        | "rechecking_source"
-                        | "resume_validation"
-                        | "verifying_destination"
-                )
-            {
-                let sample = self.work.get(active.phase);
-                // A completed phase was already committed before its final event.
-                if value["status"] != "completed" {
-                    done.insert(
-                        active.phase.to_string(),
-                        json!(sample.map_or(0, |s| s.bytes) + active.bytes),
-                    );
+                let mut timing = json!({
+                    "bytes": bytes, "files": sample.files,
+                    "elapsedMs": sample.elapsed.as_millis() as u64,
+                    "largeBytes": large_bytes, "largeFiles": sample.large_files,
+                    "largeElapsedMs": sample.large_elapsed.as_millis() as u64,
+                });
+                if sample.unread_bytes > 0 {
+                    timing["unreadBytes"] = json!(sample.unread_bytes);
                 }
+                if sample.added.files > 0 {
+                    timing["addedBytes"] = json!(sample.added.bytes);
+                    timing["addedFiles"] = json!(sample.added.files);
+                    timing["addedSmallFiles"] = json!(sample.added.small_files);
+                }
+                timings.insert(phase.to_string(), timing);
             }
             envelope["workDoneByPhase"] = Value::Object(done);
             envelope["workRatesBps"] = Value::Object(rates);
+            envelope["workTimingByPhase"] = Value::Object(timings);
         }
         envelope["verified_bytes"] =
             json!(self.destinations.values().map(|s| s.verified).sum::<u64>());
@@ -223,6 +304,32 @@ impl Events {
         self.last_event = now;
     }
 
+    // Allocate wall time among concurrent work phases. Four workers doing
+    // the same phase for a second contribute one second, not four.
+    fn tick_work(&mut self, now: Instant) {
+        let elapsed = now.saturating_duration_since(self.work_at);
+        self.work_at = now;
+        let units = self
+            .active
+            .values()
+            .filter_map(|active| work_bucket(active.phase).map(|phase| (phase, active)))
+            .count() as u32;
+        if units > 0 {
+            let share = elapsed / units;
+            for (phase, active) in self
+                .active
+                .values()
+                .filter_map(|active| work_bucket(active.phase).map(|phase| (phase, active)))
+            {
+                let work = self.work.entry(phase).or_default();
+                work.elapsed += share;
+                if active.large() {
+                    work.large_elapsed += share;
+                }
+            }
+        }
+    }
+
     fn start_phase(
         &mut self,
         phase: &'static str,
@@ -230,19 +337,29 @@ impl Events {
         destination: Option<&Path>,
         total: u64,
         now: Instant,
-    ) {
-        let visible =
-            file.is_none() || total >= FILE_DETAIL_BYTES || self.file_size >= FILE_DETAIL_BYTES;
-        self.active = Some(Active {
-            phase,
-            file: file.map(|p| p.to_string_lossy().into_owned()),
-            destination: destination.map(|p| p.to_string_lossy().into_owned()),
-            bytes: 0,
-            total,
-            started: now,
-            last_progress: now,
-            visible,
-        });
+    ) -> u64 {
+        self.tick_work(now);
+        self.next_phase_id += 1;
+        let id = self.next_phase_id;
+        let visible = file.is_none()
+            || total >= FILE_DETAIL_BYTES
+            || (total == 0 && self.file_size >= FILE_DETAIL_BYTES);
+        if let Some(bucket) = work_bucket(phase) {
+            self.work.entry(bucket).or_default();
+        }
+        self.active.insert(
+            id,
+            Active {
+                phase,
+                file: file.map(|p| p.to_string_lossy().into_owned()),
+                destination: destination.map(|p| p.to_string_lossy().into_owned()),
+                bytes: 0,
+                total,
+                started: now,
+                last_progress: now,
+                visible,
+            },
+        );
         if let Some(destination) = destination
             && let Some((_, state)) = self
                 .destinations
@@ -264,17 +381,18 @@ impl Events {
             }
         }
         if visible {
-            self.send(json!({"type": "phase", "status": "running"}), now);
+            self.send_phase(id, json!({"type": "phase", "status": "running"}), now);
         }
+        id
     }
 
-    fn promote(&mut self, now: Instant) {
-        if let Some(a) = &mut self.active
+    fn promote(&mut self, id: u64, now: Instant) {
+        if let Some(a) = self.active.get_mut(&id)
             && !a.visible
             && now.duration_since(a.started) >= CADENCE
         {
             a.visible = true;
-            self.send(json!({"type": "phase", "status": "running"}), now);
+            self.send_phase(id, json!({"type": "phase", "status": "running"}), now);
         }
     }
 
@@ -291,13 +409,13 @@ impl Events {
         }
     }
 
-    fn progress(&mut self, bytes: u64, now: Instant) {
-        if let Some(a) = &mut self.active {
+    fn progress(&mut self, id: u64, bytes: u64, now: Instant) {
+        if let Some(a) = self.active.get_mut(&id) {
             a.bytes = bytes;
         }
         let active = self
             .active
-            .as_ref()
+            .get(&id)
             .map(|a| (a.phase, a.destination.clone(), a.bytes));
         if let Some(("verifying_destination", Some(destination), bytes)) = active
             && let Some((_, state)) = self
@@ -307,58 +425,59 @@ impl Events {
         {
             state.current_verified = bytes;
         }
-        self.promote(now);
-        if let Some(a) = &mut self.active
+        self.promote(id, now);
+        if let Some(a) = self.active.get_mut(&id)
             && a.visible
             && now.duration_since(a.last_progress) >= CADENCE
         {
             a.last_progress = now;
-            self.send(json!({"type": "phase_progress"}), now);
+            self.send_phase(id, json!({"type": "phase_progress"}), now);
         }
         self.aggregate_progress(now);
     }
 
     fn heartbeat(&mut self, now: Instant) {
-        self.promote(now);
-        if self.active.as_ref().is_some_and(|a| a.visible)
+        for id in self.active.keys().copied().collect::<Vec<_>>() {
+            self.promote(id, now);
+        }
+        if self.active.values().any(|a| a.visible)
             && now.duration_since(self.last_event) >= Duration::from_secs(1)
         {
             self.send(json!({"type": "heartbeat"}), now);
         }
     }
 
-    fn end_phase(&mut self, completed: bool, now: Instant) {
-        self.promote(now);
-        if completed
-            && let Some(a) = &self.active
-            && matches!(
-                a.phase,
-                "copying"
-                    | "reading_source"
-                    | "rechecking_source"
-                    | "resume_validation"
-                    | "verifying_destination"
-            )
-        {
-            let sample = self.work.entry(a.phase).or_default();
-            sample.bytes += a.bytes;
-            sample.elapsed += now.duration_since(a.started);
+    fn end_phase(&mut self, id: u64, completed: bool, now: Instant) {
+        self.promote(id, now);
+        self.tick_work(now);
+        let Some(active) = self.active.remove(&id) else {
+            return;
+        };
+        if completed && work_bucket(active.phase) == Some(active.phase) {
+            let sample = self.work.entry(active.phase).or_default();
+            sample.bytes += active.bytes;
+            sample.files += 1;
+            if active.phase == "resume_validation" {
+                sample.unread_bytes += active.total.saturating_sub(active.bytes);
+            }
+            if active.large() {
+                sample.large_bytes += active.bytes;
+                sample.large_files += 1;
+            }
         }
-        // Failures are attributed at the actual destination operation, never to
-        // every writer sharing a source-scoped phase.
-        if self.active.as_ref().is_some_and(|a| a.visible) {
+        if active.visible {
             let status = if completed { "completed" } else { "failed" };
             let error = if completed {
                 None
             } else {
                 Some("operation failed; see following file/error event")
             };
-            self.send(
+            self.send_with_phase(
                 json!({"type": "phase", "status": status, "error": error}),
                 now,
+                Some(&active),
             );
         }
-        self.active = None;
     }
 }
 
@@ -503,10 +622,11 @@ pub fn destination_begin(root: &Path) {
 pub fn destination_copied(root: &Path) {
     if let Some(events) = EVENTS.get() {
         let mut e = events.lock().expect("events lock");
-        if let Some(state) = e.destinations.get_mut(&root.to_string_lossy().into_owned())
-            && state.last_error.is_none()
-        {
-            state.status = "copied";
+        if let Some(state) = e.destinations.get_mut(&root.to_string_lossy().into_owned()) {
+            state.files_written += 1;
+            if state.last_error.is_none() {
+                state.status = "copied";
+            }
         }
     }
 }
@@ -516,9 +636,37 @@ pub fn destination_verified(root: &Path, bytes: u64) {
         let mut e = events.lock().expect("events lock");
         if let Some(state) = e.destinations.get_mut(&root.to_string_lossy().into_owned()) {
             state.verified += bytes;
+            state.files_verified += 1;
             state.current_verified = bytes;
             if state.last_error.is_none() {
                 state.status = "verified";
+            }
+        }
+    }
+}
+
+pub fn resume_verified(roots: &[PathBuf], bytes: u64) {
+    if let Some(events) = EVENTS.get() {
+        let mut e = events.lock().expect("events lock");
+        for root in roots {
+            if let Some(state) = e.destinations.get_mut(root.to_string_lossy().as_ref()) {
+                state.resumed += bytes;
+                state.verified += bytes;
+                state.files_verified += 1;
+                if state.last_error.is_none() {
+                    state.status = "verified";
+                }
+            }
+        }
+    }
+}
+
+pub fn add_planned_work(work: impl IntoIterator<Item = (&'static str, WorkPlan)>) {
+    if let Some(events) = EVENTS.get() {
+        let mut e = events.lock().expect("events lock");
+        if e.enabled {
+            for (phase, plan) in work {
+                e.work.entry(phase).or_default().added.add(plan);
             }
         }
     }
@@ -562,10 +710,9 @@ pub fn emit_progress<T: Serialize>(event: &T) {
     }
 }
 
-/// Only one operation is active in this serial engine. Complete explicitly;
-/// early returns clear the operation and emit failed when detail is visible.
+/// Each worker owns its phase handle until completion or failure.
 pub struct Phase {
-    enabled: bool,
+    id: Option<u64>,
     completed: bool,
 }
 impl Phase {
@@ -575,29 +722,26 @@ impl Phase {
         destination: Option<&Path>,
         total: u64,
     ) -> Self {
-        let mut enabled = false;
-        if let Some(events) = EVENTS.get() {
+        let id = EVENTS.get().and_then(|events| {
             let mut e = events.lock().expect("events lock");
-            enabled = e.enabled;
-            if enabled {
-                e.start_phase(phase, file, destination, total, Instant::now());
-            }
-        }
+            e.enabled
+                .then(|| e.start_phase(phase, file, destination, total, Instant::now()))
+        });
         Self {
-            enabled,
+            id,
             completed: false,
         }
     }
+
     pub fn progress(&self, bytes: u64) {
-        if !self.enabled {
-            return;
+        if let Some(id) = self.id {
+            EVENTS
+                .get()
+                .expect("initialised")
+                .lock()
+                .expect("events lock")
+                .progress(id, bytes, Instant::now());
         }
-        EVENTS
-            .get()
-            .expect("initialised")
-            .lock()
-            .expect("events lock")
-            .progress(bytes, Instant::now());
     }
     pub fn finish(mut self) {
         self.completed = true;
@@ -605,13 +749,13 @@ impl Phase {
 }
 impl Drop for Phase {
     fn drop(&mut self) {
-        if self.enabled {
+        if let Some(id) = self.id {
             EVENTS
                 .get()
                 .expect("initialised")
                 .lock()
                 .expect("events lock")
-                .end_phase(self.completed, Instant::now());
+                .end_phase(id, self.completed, Instant::now());
         }
     }
 }

@@ -51,7 +51,7 @@ fn envelope_preserves_legacy_values_and_orders_events() {
 #[test]
 fn phase_and_aggregate_cadence_are_independent_and_bounded() {
     let (mut e, now) = state();
-    e.start_phase(
+    let phase = e.start_phase(
         "copying",
         Some(Path::new("clip")),
         None,
@@ -60,7 +60,7 @@ fn phase_and_aggregate_cadence_are_independent_and_bounded() {
     );
     e.aggregate = Some(json!({"type": "progress", "copied_files": 0}));
     for ms in 0..1000 {
-        e.progress(ms, now + Duration::from_millis(ms));
+        e.progress(phase, ms, now + Duration::from_millis(ms));
     }
     assert_eq!(
         e.captured
@@ -81,21 +81,21 @@ fn phase_and_aggregate_cadence_are_independent_and_bounded() {
 #[test]
 fn fast_small_files_emit_no_phase_pairs() {
     let (mut e, now) = state();
-    e.start_phase("copying", Some(Path::new("small")), None, 4096, now);
-    e.progress(4096, now + Duration::from_millis(1));
-    e.end_phase(true, now + Duration::from_millis(2));
+    let phase = e.start_phase("copying", Some(Path::new("small")), None, 4096, now);
+    e.progress(phase, 4096, now + Duration::from_millis(1));
+    e.end_phase(phase, true, now + Duration::from_millis(2));
     assert!(e.captured.is_empty());
-    assert!(e.active.is_none());
+    assert!(e.active.is_empty());
 }
 
 #[test]
 fn slow_small_phase_promotes_after_threshold_and_retains_actual_elapsed() {
     let (mut e, now) = state();
-    e.start_phase("copying", Some(Path::new("small")), None, 4096, now);
-    e.progress(0, now + Duration::from_millis(249));
+    let phase = e.start_phase("copying", Some(Path::new("small")), None, 4096, now);
+    e.progress(phase, 0, now + Duration::from_millis(249));
     assert!(e.captured.is_empty());
-    e.progress(4096, now + CADENCE);
-    e.end_phase(true, now + Duration::from_millis(251));
+    e.progress(phase, 4096, now + CADENCE);
+    e.end_phase(phase, true, now + Duration::from_millis(251));
     assert_eq!(e.captured[0]["type"], "phase");
     assert_eq!(e.captured[0]["phaseElapsedMs"], 250);
     assert_eq!(e.captured.last().unwrap()["status"], "completed");
@@ -104,14 +104,14 @@ fn slow_small_phase_promotes_after_threshold_and_retains_actual_elapsed() {
 #[test]
 fn failed_phase_reports_failure_and_clears_active_context() {
     let (mut e, now) = state();
-    e.start_phase(
+    let phase = e.start_phase(
         "copying",
         Some(Path::new("clip")),
         None,
         FILE_DETAIL_BYTES,
         now,
     );
-    e.end_phase(false, now + Duration::from_millis(1));
+    e.end_phase(phase, false, now + Duration::from_millis(1));
     let failure = e.captured.last().unwrap();
     assert_eq!(failure["status"], "failed");
     assert!(
@@ -120,7 +120,7 @@ fn failed_phase_reports_failure_and_clears_active_context() {
             .unwrap()
             .contains("operation failed")
     );
-    assert!(e.active.is_none());
+    assert!(e.active.is_empty());
     e.send(json!({"type": "done", "ok": false}), now + CADENCE);
     assert_eq!(e.captured.last().unwrap()["phase"], Value::Null);
 }
@@ -193,15 +193,15 @@ fn small_successful_phases_feed_work_totals_but_skipped_hashing_does_not() {
         ("hashing_skipped_source", 10),
         ("rechecking_source", 20),
     ] {
-        e.start_phase(
+        let id = e.start_phase(
             phase,
             Some(Path::new("small")),
             None,
             4096,
             now + Duration::from_millis(offset),
         );
-        e.progress(4096, now + Duration::from_millis(offset + 1));
-        e.end_phase(true, now + Duration::from_millis(offset + 2));
+        e.progress(id, 4096, now + Duration::from_millis(offset + 1));
+        e.end_phase(id, true, now + Duration::from_millis(offset + 2));
     }
     e.send(json!({"type":"progress"}), now + CADENCE);
     let v = e.captured.last().unwrap();
@@ -266,4 +266,32 @@ fn destination_failure_is_specific_and_sticky_across_later_files() {
         bad.last_error.as_deref(),
         Some("create b.bin: is a directory")
     );
+}
+
+#[test]
+fn overlapping_phases_count_each_file_and_share_wall_time() {
+    let (mut e, now) = state();
+    let copy_one = e.start_phase("copying", Some(Path::new("first")), None, 4096, now);
+    let copy_two = e.start_phase("copying", Some(Path::new("second")), None, 0, now);
+    let verify = e.start_phase(
+        "verifying_destination",
+        Some(Path::new("previous")),
+        None,
+        2048,
+        now,
+    );
+    let later = now + Duration::from_millis(120);
+    e.progress(copy_one, 4096, later);
+    e.progress(verify, 2048, later);
+    e.end_phase(copy_one, true, later);
+    e.end_phase(copy_two, true, later);
+    e.end_phase(verify, true, later);
+    e.send(json!({"type":"done"}), later);
+    let timings = &e.captured.last().unwrap()["workTimingByPhase"];
+    assert_eq!(timings["copying"]["files"], 2);
+    assert_eq!(timings["copying"]["bytes"], 4096);
+    assert_eq!(timings["copying"]["elapsedMs"], 80);
+    assert_eq!(timings["verifying_destination"]["files"], 1);
+    assert_eq!(timings["verifying_destination"]["bytes"], 2048);
+    assert_eq!(timings["verifying_destination"]["elapsedMs"], 40);
 }

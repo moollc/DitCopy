@@ -14,7 +14,7 @@
     const keys = ["mode", "hash", "speed", "verify", "perfectVerify", "nonstop", "cascade", "writeMhl",
       "writeReport", "keepAwake", "skipSystemFiles", "include", "exclude", "minSize", "maxSize", "fromDate", "toDate",
       "testDriveSpeed", "cooldownSeconds", "cooldownEveryGb", "cooldownDropPercent"];
-    const p = { src: job.src.slice(), dest: job.dest.slice(), name: job.jobName || "" };
+    const p = { src: job.src.slice(), dest: job.dest.slice(), name: job.jobName || "", parallelSmall: job.parallelSmall !== false };
     for (const k of keys) if (job[k] !== undefined) p[k] = job[k];
     return p;
   }

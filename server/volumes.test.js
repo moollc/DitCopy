@@ -486,3 +486,16 @@ test("createFolder makes the folder inside the selected drive and nowhere else",
     fs.rmSync(outside, { recursive: true, force: true });
   }
 });
+
+test("an omitted mode is the safe default, noexist, and force is still accepted", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "ditcopy-defmode-"));
+  try {
+    const src = path.join(root, "src"); fs.mkdirSync(src);
+    const opts = { startupDevs: new Set([fs.statSync(root).dev]) };
+    const check = (fields) => V.validateStart({ src: [src], dest: [path.join(root, "dst")], ...fields }, opts);
+    assert.ok(!check({}).errors.some((e) => /mode/.test(e)), "no mode is accepted");
+    assert.ok(!check({ mode: "force" }).errors.some((e) => /mode/.test(e)), "force is still selectable");
+    assert.match(check({ mode: "bogus" }).errors.join("|"), /mode must be one of/);
+    assert.match(check({ mode: "sync" }).errors.join("|"), /requires confirm/, "destructive modes still need confirmation");
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});

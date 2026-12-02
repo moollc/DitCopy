@@ -19,7 +19,17 @@ test("the form is remembered and comes back as a preset", () => {
 test("a destructive mode is never restored", () => {
   const s = memory();
   D.write(s, { src: ["/a"], dest: ["/d"], mode: "delete" });
-  assert.strictEqual(D.read(s).mode, "force");
+  assert.strictEqual(D.read(s).mode, "noexist", "it falls back to the safe default, which skips files already present");
+});
+
+test("both small-file settings round-trip and old drafts default to hybrid", () => {
+  const s = memory();
+  for (const parallelSmall of [true, false]) {
+    assert.ok(D.write(s, { src: ["/a"], dest: ["/d"], parallelSmall }));
+    assert.strictEqual(D.read(s).parallelSmall, parallelSmall);
+  }
+  s.setItem(D.KEY, JSON.stringify({ form: { src: ["/a"], dest: ["/d"] } }));
+  assert.strictEqual(D.read(s).parallelSmall, true);
 });
 
 test("nothing useful, broken or blocked storage gives null and never throws", () => {

@@ -3,7 +3,7 @@
   "label": "Camera triple offload",
   "src": [],
   "dest": ["", "", ""],
-  "mode": "force",
+  "mode": "noexist",
   "verify": true,
   "perfectVerify": false,
   "hash": "xxh3",

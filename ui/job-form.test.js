@@ -19,6 +19,11 @@ test("a running job becomes a form preset with every path and option", () => {
 test("confirm is never restored", () => {
   assert.strictEqual("confirm" in jobToPreset(live), false);
 });
+test("a live job restores both small-file settings and defaults older jobs to hybrid", () => {
+  assert.strictEqual(jobToPreset({ ...live, parallelSmall: true }).parallelSmall, true);
+  assert.strictEqual(jobToPreset({ ...live, parallelSmall: false }).parallelSmall, false);
+  assert.strictEqual(jobToPreset(live).parallelSmall, true);
+});
 test("finished, incomplete or path-less jobs do not fill the form", () => {
   assert.strictEqual(jobToPreset({ ...live, status: "done" }), null);
   assert.strictEqual(jobToPreset({ ...live, status: "incomplete" }), null);

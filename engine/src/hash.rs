@@ -90,7 +90,7 @@ fn hash_reader_progress(
     algo: HashAlgo,
     phase: Option<&Phase>,
 ) -> Result<(String, u64)> {
-    hash_reader_progress_at(&mut reader, algo, phase, 0)
+    hash_reader_progress_at(&mut reader, algo, phase, 0, CHUNK_SIZE)
 }
 
 fn hash_reader_progress_at(
@@ -98,9 +98,10 @@ fn hash_reader_progress_at(
     algo: HashAlgo,
     phase: Option<&Phase>,
     offset: u64,
+    buffer_size: usize,
 ) -> Result<(String, u64)> {
     let mut hasher = StreamingHasher::new(algo);
-    let mut buf = vec![0u8; CHUNK_SIZE];
+    let mut buf = vec![0u8; buffer_size];
     let mut total = 0u64;
     loop {
         let n = reader.read(&mut buf)?;
@@ -132,7 +133,8 @@ pub fn hash_file_phase(
 ) -> Result<(String, u64)> {
     let progress = Phase::start(phase, Some(source), destination, total);
     let f = File::open(path).with_context(|| format!("open {}", path.display()))?;
-    let result = hash_reader_progress(f, algo, Some(&progress))?;
+    let buffer_size = total.clamp(4096, CHUNK_SIZE as u64) as usize;
+    let result = hash_reader_progress_at(f, algo, Some(&progress), 0, buffer_size)?;
     progress.finish();
     Ok(result)
 }
@@ -144,7 +146,7 @@ pub fn hash_file_phase_at(
     offset: u64,
 ) -> Result<(String, u64)> {
     let f = File::open(path).with_context(|| format!("open {}", path.display()))?;
-    hash_reader_progress_at(f, algo, Some(phase), offset)
+    hash_reader_progress_at(f, algo, Some(phase), offset, CHUNK_SIZE)
 }
 
 #[cfg(test)]

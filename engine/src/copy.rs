@@ -2,18 +2,16 @@
 compile_error!("test-hooks must never be enabled in release builds");
 #[cfg(all(feature = "test-hooks", debug_assertions))]
 mod test_writer;
-use crate::events::Phase;
+use crate::events::{Phase, WorkPlan};
 use crate::filters::rel_forward;
 use crate::hash::{CHUNK_SIZE, HashAlgo, StreamingHasher, hash_file_phase};
 use anyhow::{Context, Result, anyhow};
 use clap::ValueEnum;
-use std::cell::RefCell;
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::fs::{self, File, FileTimes, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -21,11 +19,16 @@ use std::time::{Duration, Instant, SystemTime};
 use walkdir::WalkDir;
 
 pub const MTIME_SLACK_SECS: u64 = 2;
+pub const SMALL_FILE_BYTES: u64 = 16 * 1024 * 1024;
+pub const SMALL_BATCH_FILES: usize = 64;
+// Each worker uses at most one 8 MiB chunk at a time. The CLI's minimum
+// total buffer budget is 32 MiB. Large-file queues run outside the pool.
+const SMALL_WORKERS: usize = 4;
 
 #[derive(Clone, Copy, Debug, ValueEnum, PartialEq, Eq, Default)]
 pub enum CopyMode {
-    #[default]
     Force,
+    #[default]
     Noexist,
     Diff,
     Newer,
@@ -246,7 +249,7 @@ fn published_path(path: &Path) -> PathBuf {
 fn clean_stale_partials(dest: &Path, opts: &CopyOptions<'_>) -> std::io::Result<Vec<PathBuf>> {
     let parent = dest.parent().unwrap_or_else(|| Path::new("."));
     let candidates = {
-        let mut runtime = opts.runtime.borrow_mut();
+        let mut runtime = opts.runtime.lock().unwrap();
         if !runtime.partial_candidates.contains_key(parent) {
             let mut names: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
             for entry in fs::read_dir(parent)? {
@@ -404,12 +407,14 @@ impl Cooldown {
     }
 }
 
+#[derive(Clone)]
 pub struct CopyOptions<'a> {
-    pub runtime: Rc<RefCell<CopyRuntime>>,
+    pub runtime: Arc<Mutex<CopyRuntime>>,
     pub writer_buffer_mib: u64,
     pub writer_total_buffer_mib: u64,
     pub nonstop: bool,
-    pub failures: &'a RefCell<BTreeMap<PathBuf, String>>,
+    pub local_failures: bool,
+    pub failures: &'a Mutex<BTreeMap<PathBuf, String>>,
     pub mode: CopyMode,
     pub dests: &'a [PathBuf],
     pub verify: bool,
@@ -426,24 +431,28 @@ impl CopyOptions<'_> {
     pub fn healthy_roots(&self) -> Vec<PathBuf> {
         self.dests
             .iter()
-            .filter(|r| !self.failures.borrow().contains_key(*r))
+            .filter(|r| !self.failures.lock().unwrap().contains_key(*r))
             .cloned()
             .collect()
     }
     fn failed(&self, dest: &Path) -> bool {
         self.failures
-            .borrow()
+            .lock()
+            .unwrap()
             .contains_key(root_for_path(dest, self.dests))
     }
     fn fail(&self, dest: &Path, message: String) -> Result<()> {
         let root = root_for_path(dest, self.dests);
-        let fresh = !self.failures.borrow().contains_key(root);
-        self.failures
-            .borrow_mut()
-            .entry(root.to_path_buf())
-            .or_insert_with(|| message.clone());
-        crate::events::destination_failed(root, message.clone());
-        if fresh {
+        let fresh = {
+            let mut failures = self.failures.lock().unwrap();
+            let fresh = !failures.contains_key(root);
+            failures
+                .entry(root.to_path_buf())
+                .or_insert_with(|| message.clone());
+            fresh
+        };
+        if !self.local_failures && fresh {
+            crate::events::destination_failed(root, message.clone());
             crate::events::emit(
                 &serde_json::json!({"type":"destination_error","destination":root,"message":message,"status":"failed"}),
             );
@@ -456,7 +465,26 @@ impl CopyOptions<'_> {
     }
 }
 
+enum PreparedFile {
+    Finished(FileOutcome),
+    Publish {
+        hash: String,
+        bytes: u64,
+        pending: Vec<(PathBuf, PathBuf)>,
+    },
+}
+
 pub fn copy_one_file(planned: &PlannedFile, opts: &CopyOptions<'_>) -> Result<FileOutcome> {
+    let prepared = prepare_file(planned, opts)?;
+    let outcome = publish_file(planned, prepared, opts, None)?;
+    remove_moved_source(planned, opts, &outcome)?;
+    Ok(outcome)
+}
+
+fn prepare_file(planned: &PlannedFile, opts: &CopyOptions<'_>) -> Result<PreparedFile> {
+    let preparing = (opts.local_failures
+        && !matches!(opts.mode, CopyMode::Delete | CopyMode::VerifyOnly))
+    .then(|| Phase::start("preparing_copy", Some(&planned.src), None, 0));
     let src_meta =
         fs::metadata(&planned.src).with_context(|| format!("stat {}", planned.src.display()))?;
     let src_mtime = src_meta.modified().ok();
@@ -466,9 +494,9 @@ pub fn copy_one_file(planned: &PlannedFile, opts: &CopyOptions<'_>) -> Result<Fi
     if opts.mode == CopyMode::Delete {
         fs::remove_file(&planned.src)
             .with_context(|| format!("delete source {}", planned.src.display()))?;
-        return Ok(FileOutcome::Deleted {
+        return Ok(PreparedFile::Finished(FileOutcome::Deleted {
             bytes: planned.size,
-        });
+        }));
     }
     if opts.healthy_roots().is_empty() {
         return Err(DestinationError("no destinations remain".into()).into());
@@ -486,6 +514,7 @@ pub fn copy_one_file(planned: &PlannedFile, opts: &CopyOptions<'_>) -> Result<Fi
         }
     }
     if active_dests.is_empty() {
+        drop(preparing);
         let (hash, bytes) = hash_file_phase(
             &planned.src,
             opts.hash_algo,
@@ -494,10 +523,10 @@ pub fn copy_one_file(planned: &PlannedFile, opts: &CopyOptions<'_>) -> Result<Fi
             None,
             planned.size,
         )?;
-        return Ok(FileOutcome::Skipped { bytes, hash });
+        return Ok(PreparedFile::Finished(FileOutcome::Skipped { bytes, hash }));
     }
     if opts.mode == CopyMode::VerifyOnly {
-        return verify_only_file(planned, &active_dests, opts);
+        return verify_only_file(planned, &active_dests, opts).map(PreparedFile::Finished);
     }
     let mut ready = Vec::new();
     for dest in active_dests {
@@ -543,6 +572,9 @@ pub fn copy_one_file(planned: &PlannedFile, opts: &CopyOptions<'_>) -> Result<Fi
         })
         .collect();
     let temporary: Vec<PathBuf> = pending.iter().map(|(_, temp)| temp.clone()).collect();
+    if let Some(phase) = preparing {
+        phase.finish();
+    }
     let (hash, total) = if matches!(opts.disk_mode, DiskMode::Same) {
         copy_same_disk(planned, &temporary, opts)?
     } else {
@@ -585,23 +617,111 @@ pub fn copy_one_file(planned: &PlannedFile, opts: &CopyOptions<'_>) -> Result<Fi
     if opts.healthy_roots().is_empty() {
         return Err(DestinationError("no destinations remain after verification".into()).into());
     }
-    let finalising = Phase::start("finalising", Some(&planned.src), None, 0);
+    if opts.local_failures && opts.mode == CopyMode::Move {
+        // Move removes the source. Flush file data before the batch commits
+        // its directory entries, even when copy-only batching can skip it.
+        for temp in &written {
+            if !opts.failed(temp)
+                && let Err(error) = OpenOptions::new()
+                    .write(true)
+                    .open(temp)
+                    .and_then(|file| file.sync_all())
+            {
+                opts.fail(
+                    temp,
+                    format!("sync file {}: {error}", published_path(temp).display()),
+                )?;
+            }
+        }
+    }
+    Ok(PreparedFile::Publish {
+        hash,
+        bytes: total,
+        pending,
+    })
+}
+
+type BatchDirectories = BTreeMap<PathBuf, BTreeSet<PathBuf>>;
+
+fn publish_file(
+    planned: &PlannedFile,
+    prepared: PreparedFile,
+    opts: &CopyOptions<'_>,
+    mut directories: Option<&mut BatchDirectories>,
+) -> Result<FileOutcome> {
+    let PreparedFile::Publish {
+        hash,
+        bytes,
+        pending,
+    } = prepared
+    else {
+        let PreparedFile::Finished(mut outcome) = prepared else {
+            unreachable!()
+        };
+        if let FileOutcome::Verified { destinations, .. } = &mut outcome {
+            destinations.retain(|root| !opts.failed(root));
+            if destinations.is_empty() {
+                return Err(
+                    DestinationError("no destinations remain after verification".into()).into(),
+                );
+            }
+        }
+        return Ok(outcome);
+    };
+    let phase = if directories.is_some() {
+        "finalising_copy"
+    } else {
+        "finalising"
+    };
+    let finalising = Phase::start(phase, Some(&planned.src), None, 0);
+    let mut published = Vec::new();
     for (dest, temp) in pending {
         if opts.failed(&dest) {
             continue;
         }
+        let root = root_for_path(&dest, opts.dests);
         if let Err(e) = fs::rename(&temp, &dest) {
             opts.fail(&dest, format!("publish {}: {e}", dest.display()))?;
+        } else {
+            if let Some(directories) = directories.as_deref_mut() {
+                // Include the directory chain up to the destination root's parent:
+                // mkdir may have created directories as well as the final entry.
+                for parent in dest.ancestors().skip(1) {
+                    if parent.as_os_str().is_empty() {
+                        break;
+                    }
+                    directories
+                        .entry(parent.to_path_buf())
+                        .or_default()
+                        .insert(root.to_path_buf());
+                    if !parent.starts_with(root) {
+                        break;
+                    }
+                }
+            }
+            published.push(root.to_path_buf());
         }
     }
-    ready.retain(|d| !opts.failed(d));
-    if ready.is_empty() {
+    published.retain(|root| !opts.failed(root));
+    if published.is_empty() {
         return Err(DestinationError("no destinations published".into()).into());
     }
+    finalising.finish();
+    Ok(FileOutcome::Copied {
+        bytes,
+        hash,
+        destinations: published,
+    })
+}
 
-    if opts.mode == CopyMode::Move {
+fn remove_moved_source(
+    planned: &PlannedFile,
+    opts: &CopyOptions<'_>,
+    outcome: &FileOutcome,
+) -> Result<()> {
+    if opts.mode == CopyMode::Move && matches!(outcome, FileOutcome::Copied { .. }) {
         // Keep recovery footage whenever any configured copy is missing.
-        if opts.failures.borrow().is_empty() {
+        if opts.failures.lock().unwrap().is_empty() {
             fs::remove_file(&planned.src)
                 .with_context(|| format!("move: delete source {}", planned.src.display()))?;
         } else {
@@ -610,16 +730,229 @@ pub fn copy_one_file(planned: &PlannedFile, opts: &CopyOptions<'_>) -> Result<Fi
             );
         }
     }
-    finalising.finish();
-    Ok(FileOutcome::Copied {
-        bytes: total,
-        hash,
-        destinations: ready
+    Ok(())
+}
+
+#[cfg(unix)]
+fn sync_batch_dirs(directories: BatchDirectories) -> BTreeMap<PathBuf, String> {
+    // Descendants precede their parents. Each directory is synced once per batch.
+    let mut failures = BTreeMap::new();
+    for (directory, roots) in directories.into_iter().rev() {
+        if let Err(error) = File::open(&directory).and_then(|dir| dir.sync_all()) {
+            for root in roots {
+                failures
+                    .entry(root)
+                    .or_insert_with(|| format!("sync directory {}: {error}", directory.display()));
+            }
+        }
+    }
+    failures
+}
+
+#[cfg(windows)]
+fn sync_batch_dirs(_directories: BatchDirectories) -> BTreeMap<PathBuf, String> {
+    // Windows does not support opening a directory and calling File::sync_all.
+    BTreeMap::new()
+}
+
+/// Work for the destinations that need this file under the selected mode.
+pub fn planned_work(
+    file: &PlannedFile,
+    opts: &CopyOptions<'_>,
+    source_mtime_secs: Option<u64>,
+) -> impl Iterator<Item = (&'static str, WorkPlan)> {
+    let targets = match opts.mode {
+        CopyMode::Delete => 0,
+        CopyMode::VerifyOnly => opts.dests.len(),
+        mode => opts
+            .dests
             .iter()
-            .filter(|d| !opts.failed(d))
-            .map(|d| root_for_path(d, opts.dests).to_path_buf())
-            .collect(),
-    })
+            .filter(|root| {
+                !should_skip(
+                    mode,
+                    &dest_path(root, &file.rel),
+                    file.size,
+                    source_mtime_secs,
+                )
+            })
+            .count(),
+    } as u64;
+    let verify_only = opts.mode == CopyMode::VerifyOnly;
+    let copies = if verify_only || targets == 0 {
+        0
+    } else if opts.disk_mode == DiskMode::Same {
+        targets
+    } else {
+        1
+    };
+    let rechecks = u64::from(targets > 0 && (opts.perfect_verify || verify_only));
+    let verifies = if opts.verify || opts.perfect_verify || verify_only {
+        targets
+    } else {
+        0
+    };
+    [
+        ("copying", copies),
+        ("rechecking_source", rechecks),
+        ("verifying_destination", verifies),
+    ]
+    .into_iter()
+    .filter(|(_, files)| *files > 0)
+    .map(move |(phase, files)| (phase, WorkPlan::new(file.size, files)))
+}
+
+/// Resolve existing destination parents so aliases do not race with skip checks
+/// or publication. Missing parents are represented relative to the nearest
+/// existing ancestor. Fold case conservatively for case-insensitive volumes.
+fn batch_key(path: &Path, parents: &mut BTreeMap<PathBuf, PathBuf>) -> PathBuf {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let canonical = parents.entry(parent.to_path_buf()).or_insert_with(|| {
+        parent
+            .ancestors()
+            .find_map(|ancestor| {
+                let lookup = if ancestor.as_os_str().is_empty() {
+                    Path::new(".")
+                } else {
+                    ancestor
+                };
+                fs::canonicalize(lookup)
+                    .ok()
+                    .map(|real| real.join(parent.strip_prefix(ancestor).unwrap_or(parent)))
+            })
+            .unwrap_or_else(|| parent.to_path_buf())
+    });
+    PathBuf::from(
+        canonical
+            .join(path.file_name().unwrap_or_default())
+            .to_string_lossy()
+            .to_lowercase(),
+    )
+}
+
+pub fn small_batch_len(
+    files: &[PlannedFile],
+    opts: &CopyOptions<'_>,
+    eligible: impl Fn(&PlannedFile) -> bool,
+) -> usize {
+    let mut paths = BTreeSet::new();
+    let mut parents = BTreeMap::new();
+    let mut count = 0;
+    for file in files.iter().take(SMALL_BATCH_FILES) {
+        if file.size >= SMALL_FILE_BYTES || !eligible(file) {
+            break;
+        }
+        let keys = opts
+            .dests
+            .iter()
+            .map(|root| batch_key(&dest_path(root, &file.rel), &mut parents))
+            .collect::<Vec<_>>();
+        if keys.iter().any(|key| {
+            paths.iter().any(|prior: &PathBuf| {
+                prior.starts_with(key)
+                    || key.starts_with(prior)
+                    || (prior.parent() == key.parent()
+                        && (!prior
+                            .file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .is_ascii()
+                            && !key
+                                .file_name()
+                                .unwrap_or_default()
+                                .to_string_lossy()
+                                .is_ascii()))
+            })
+        }) {
+            break;
+        }
+        paths.extend(keys);
+        count += 1;
+    }
+    count
+}
+
+/// A bounded batch owns its workers until all reads/writes have drained.
+/// Workers only create and verify unique partials. Publication and failure
+/// decisions are applied in source order by the coordinator.
+pub fn copy_small_batch(files: &[PlannedFile], opts: &CopyOptions<'_>) -> Vec<Result<FileOutcome>> {
+    let next = AtomicUsize::new(0);
+    let mut results = thread::scope(|scope| {
+        let workers: Vec<_> = (0..SMALL_WORKERS.min(files.len()))
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut completed = Vec::new();
+                    loop {
+                        let index = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(file) = files.get(index) else { break };
+                        let failures = Mutex::new(opts.failures.lock().unwrap().clone());
+                        let worker = CopyOptions {
+                            failures: &failures,
+                            local_failures: true,
+                            ..opts.clone()
+                        };
+                        let prepared = prepare_file(file, &worker);
+                        completed.push((index, prepared, failures.into_inner().unwrap()));
+                    }
+                    completed
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .flat_map(|worker| worker.join().expect("small-file worker"))
+            .collect::<Vec<_>>()
+    });
+    results.sort_unstable_by_key(|(index, _, _)| *index);
+
+    let mut directories = BatchDirectories::new();
+    let mut outcomes = Vec::with_capacity(files.len());
+    for (index, prepared, failures) in results {
+        let outcome = (|| {
+            for (root, message) in failures {
+                if !opts.failed(&root) {
+                    opts.fail(&root, message)?;
+                }
+            }
+            publish_file(&files[index], prepared?, opts, Some(&mut directories))
+        })();
+        let abort = outcome.is_err() && (!opts.nonstop || opts.healthy_roots().is_empty());
+        outcomes.push(outcome);
+        if abort {
+            break;
+        }
+    }
+
+    let sync_errors = if directories.is_empty() {
+        BTreeMap::new()
+    } else {
+        let sync = Phase::start("finalising_copy", None, None, 0);
+        let failures = sync_batch_dirs(directories);
+        sync.finish();
+        failures
+    };
+    for (root, message) in &sync_errors {
+        let _ = opts.fail(root, message.clone());
+    }
+    for (file, outcome) in files.iter().zip(&mut outcomes) {
+        if let Ok(copied) = outcome {
+            if let FileOutcome::Copied { destinations, .. } = copied {
+                let count = destinations.len();
+                destinations.retain(|root| !sync_errors.contains_key(root));
+                if destinations.is_empty() || (!opts.nonstop && destinations.len() != count) {
+                    *outcome =
+                        Err(DestinationError("destination directory sync failed".into()).into());
+                    continue;
+                }
+            }
+            if let Err(error) = remove_moved_source(file, opts, copied) {
+                *outcome = Err(error);
+                if !opts.nonstop {
+                    break;
+                }
+            }
+        }
+    }
+    outcomes
 }
 
 fn root_for_path<'a>(dest: &'a Path, roots: &'a [PathBuf]) -> &'a Path {
@@ -753,7 +1086,8 @@ fn create_copy_file(dest: &Path, size: u64, opts: &CopyOptions<'_>) -> Result<Fi
         let root = root_for_path(dest, opts.dests);
         if opts
             .runtime
-            .borrow_mut()
+            .lock()
+            .unwrap()
             .preallocation_warned
             .insert(root.to_path_buf())
         {
@@ -807,58 +1141,107 @@ fn copy_small_file(
 ) -> Result<(String, u64)> {
     let phase = Phase::start("copying", Some(&planned.src), None, planned.size);
     let started = Instant::now();
-    let source = File::open(&planned.src)
+    let mut source = File::open(&planned.src)
         .with_context(|| format!("open source {}", planned.src.display()))?;
-    disable_file_cache(&source);
-    let mut data = Vec::with_capacity(planned.size as usize);
-    source.take(CHUNK_SIZE as u64).read_to_end(&mut data)?;
-    if data.len() as u64 != planned.size {
+    if !opts.local_failures {
+        disable_file_cache(&source);
+    }
+    let cooldown = Arc::clone(&opts.runtime.lock().unwrap().cooldown);
+    let mut writers = Vec::new();
+    for dest in active {
+        let file = if opts.local_failures {
+            OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(dest)
+                .map_err(anyhow::Error::from)
+        } else {
+            create_copy_file(dest, planned.size, opts)
+        };
+        match file {
+            Ok(file) => {
+                #[cfg(all(feature = "test-hooks", debug_assertions))]
+                let file = test_writer::Writer::from_env(file, root_for_path(dest, opts.dests));
+                writers.push((file, dest));
+            }
+            Err(e) => opts.fail(
+                dest,
+                format!("create {}: {e}", published_path(dest).display()),
+            )?,
+        }
+    }
+    let mut hash = StreamingHasher::new(opts.hash_algo);
+    let mut buffer = vec![0; (planned.size as usize).clamp(4096, CHUNK_SIZE)];
+    let mut total = 0u64;
+    while !writers.is_empty() {
+        let count = source.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        total += count as u64;
+        if total > planned.size {
+            return Err(anyhow!(
+                "source size changed while copying {}",
+                planned.src.display()
+            ));
+        }
+        let data = &buffer[..count];
+        hash.update(data);
+        let mut write_error = Ok(());
+        writers.retain_mut(|(file, dest)| {
+            let started = Instant::now();
+            match file.write_all(data) {
+                Ok(()) => {
+                    let root = root_for_path(dest, opts.dests);
+                    crate::events::destination_write(root, count as u64, started.elapsed());
+                    apply_writer_cooldown(
+                        &cooldown,
+                        root,
+                        count as u64,
+                        started.elapsed(),
+                        false,
+                        (
+                            opts.cooldown_seconds,
+                            opts.cooldown_every_gb.saturating_mul(1024 * 1024 * 1024),
+                            opts.cooldown_drop_percent,
+                        ),
+                    );
+                    true
+                }
+                Err(error) => {
+                    if write_error.is_ok() {
+                        write_error = opts.fail(
+                            dest,
+                            format!("write {}: {error}", published_path(dest).display()),
+                        );
+                    }
+                    false
+                }
+            }
+        });
+        write_error?;
+        phase.progress(total);
+    }
+    for (mut file, dest) in writers {
+        if let Err(e) = file.flush() {
+            opts.fail(
+                dest,
+                format!("flush {}: {e}", published_path(dest).display()),
+            )?;
+        }
+    }
+    if active.iter().all(|dest| opts.failed(dest)) {
+        return Err(DestinationError("no small file destinations completed".into()).into());
+    }
+    if total != planned.size {
         return Err(anyhow!(
             "source size changed while copying {}",
             planned.src.display()
         ));
     }
-    let mut hash = StreamingHasher::new(opts.hash_algo);
-    hash.update(&data);
-    for dest in active {
-        match create_copy_file(dest, planned.size, opts) {
-            Ok(file) => {
-                let root = root_for_path(dest, opts.dests);
-                #[cfg(all(feature = "test-hooks", debug_assertions))]
-                let file = test_writer::Writer::from_env(file, root);
-                let mut file = file;
-                let written = Instant::now();
-                if let Err(e) = file.write_all(&data).and_then(|_| file.flush()) {
-                    opts.fail(
-                        dest,
-                        format!("write {}: {e}", published_path(dest).display()),
-                    )?;
-                    continue;
-                }
-                crate::events::destination_write(root, data.len() as u64, written.elapsed());
-                apply_writer_cooldown(
-                    &opts.runtime.borrow().cooldown,
-                    root,
-                    data.len() as u64,
-                    written.elapsed(),
-                    false,
-                    (
-                        opts.cooldown_seconds,
-                        opts.cooldown_every_gb.saturating_mul(1024 * 1024 * 1024),
-                        opts.cooldown_drop_percent,
-                    ),
-                );
-            }
-            Err(e) => opts.fail(dest, format!("create {}: {e:#}", dest.display()))?,
-        }
-    }
-    if !active.iter().any(|d| !opts.failed(d)) {
-        return Err(DestinationError("no small file destinations completed".into()).into());
-    }
-    phase.progress(data.len() as u64);
     throttle_sleep(opts.speed, started.elapsed());
     phase.finish();
-    Ok((hash.finalize(), data.len() as u64))
+    Ok((hash.finalize(), total))
 }
 
 struct QueuedWriter {
@@ -873,7 +1256,7 @@ fn copy_chunk_fanout(
     active: &[PathBuf],
     opts: &CopyOptions<'_>,
 ) -> Result<(String, u64)> {
-    if planned.size < CHUNK_SIZE as u64 {
+    if opts.local_failures || planned.size < CHUNK_SIZE as u64 {
         return copy_small_file(planned, active, opts);
     }
     let queue_chunks = writer_queue_chunks(
@@ -881,11 +1264,11 @@ fn copy_chunk_fanout(
         opts.writer_total_buffer_mib,
         active.len(),
     )?;
-    if !opts.runtime.borrow().queue_reported {
+    if !opts.runtime.lock().unwrap().queue_reported {
         crate::events::emit(
             &serde_json::json!({"type":"writer_buffer_budget","perDestinationMiB":opts.writer_buffer_mib,"totalMiB":opts.writer_total_buffer_mib.min(2048),"queueChunks":queue_chunks,"chunkBytes":CHUNK_SIZE,"destinations":active.len()}),
         );
-        opts.runtime.borrow_mut().queue_reported = true;
+        opts.runtime.lock().unwrap().queue_reported = true;
     }
     let phase = Phase::start("copying", Some(&planned.src), None, planned.size);
     let mut source = File::open(&planned.src)
@@ -902,7 +1285,7 @@ fn copy_chunk_fanout(
                 let (sender, receiver) = sync_channel::<Arc<Vec<u8>>>(queue_chunks);
                 let queue_filled = Arc::new(AtomicBool::new(false));
                 let writer_filled = Arc::clone(&queue_filled);
-                let cooldown = Arc::clone(&opts.runtime.borrow().cooldown);
+                let cooldown = Arc::clone(&opts.runtime.lock().unwrap().cooldown);
                 let config = (
                     opts.cooldown_seconds,
                     opts.cooldown_every_gb.saturating_mul(1024 * 1024 * 1024),

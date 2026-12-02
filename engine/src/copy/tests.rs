@@ -1,5 +1,4 @@
 use super::*;
-use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 static NEXT: AtomicU64 = AtomicU64::new(0);
 fn fixture() -> (PathBuf, PlannedFile, Vec<PathBuf>) {
@@ -25,17 +24,18 @@ fn fixture() -> (PathBuf, PlannedFile, Vec<PathBuf>) {
 }
 fn options<'a>(
     roots: &'a [PathBuf],
-    failures: &'a RefCell<BTreeMap<PathBuf, String>>,
+    failures: &'a Mutex<BTreeMap<PathBuf, String>>,
     same: bool,
     nonstop: bool,
 ) -> CopyOptions<'a> {
     CopyOptions {
-        runtime: Rc::new(RefCell::new(CopyRuntime::default())),
+        runtime: Arc::new(Mutex::new(CopyRuntime::default())),
         writer_buffer_mib: 1024,
         writer_total_buffer_mib: 2048,
         dests: roots,
         failures,
         nonstop,
+        local_failures: false,
         mode: CopyMode::Force,
         verify: true,
         perfect_verify: true,
@@ -58,14 +58,14 @@ fn mkdir_and_create_failures_drop_only_the_bad_root_for_remaining_files() {
             } else {
                 fs::create_dir_all(roots[0].join("card/one.bin")).unwrap();
             }
-            let failures = RefCell::new(BTreeMap::new());
+            let failures = Mutex::new(BTreeMap::new());
             let opts = options(&roots, &failures, same, true);
             assert!(matches!(
                 copy_one_file(&one, &opts).unwrap(),
                 FileOutcome::Copied { .. }
             ));
             assert_eq!(fs::read(roots[1].join(&one.rel)).unwrap(), b"camera data");
-            assert_eq!(failures.borrow().len(), 1);
+            assert_eq!(failures.lock().unwrap().len(), 1);
             let two = PlannedFile {
                 src: one.src.clone(),
                 rel: PathBuf::from("later/two.bin"),
@@ -82,9 +82,9 @@ fn strict_mode_stops_before_good_destination_but_records_which_failed() {
     let (_dir, one, roots) = fixture();
     fs::create_dir_all(&roots[0]).unwrap();
     fs::write(roots[0].join("card"), b"block").unwrap();
-    let f = RefCell::new(BTreeMap::new());
+    let f = Mutex::new(BTreeMap::new());
     assert!(copy_one_file(&one, &options(&roots, &f, false, false)).is_err());
-    assert!(f.borrow().contains_key(&roots[0]));
+    assert!(f.lock().unwrap().contains_key(&roots[0]));
     assert!(!roots[1].join(&one.rel).exists());
 }
 #[test]
@@ -96,12 +96,12 @@ fn verify_mismatch_drops_bad_root_and_checks_good_root_in_both_modes() {
         }
         fs::write(roots[0].join(&one.rel), b"damaged").unwrap();
         fs::write(roots[1].join(&one.rel), b"camera data").unwrap();
-        let f = RefCell::new(BTreeMap::new());
+        let f = Mutex::new(BTreeMap::new());
         let mut opts = options(&roots, &f, false, nonstop);
         opts.mode = CopyMode::VerifyOnly;
         let result = copy_one_file(&one, &opts);
         assert_eq!(result.is_ok(), nonstop);
-        assert!(f.borrow().contains_key(&roots[0]));
+        assert!(f.lock().unwrap().contains_key(&roots[0]));
         if let Ok(FileOutcome::Verified { destinations, .. }) = result {
             assert_eq!(destinations, vec![roots[1].clone()]);
         }
@@ -112,20 +112,20 @@ fn missing_verification_destination_does_not_block_healthy_one() {
     let (_dir, one, roots) = fixture();
     fs::create_dir_all(roots[1].join("card")).unwrap();
     fs::write(roots[1].join(&one.rel), b"camera data").unwrap();
-    let f = RefCell::new(BTreeMap::new());
+    let f = Mutex::new(BTreeMap::new());
     let mut opts = options(&roots, &f, false, true);
     opts.mode = CopyMode::VerifyOnly;
     assert!(copy_one_file(&one, &opts).is_ok());
-    assert!(f.borrow().contains_key(&roots[0]));
+    assert!(f.lock().unwrap().contains_key(&roots[0]));
 }
 struct FaultWriter {
-    bytes: Rc<RefCell<Vec<u8>>>,
+    bytes: Arc<Mutex<Vec<u8>>>,
     limit: usize,
     flush_fails: bool,
 }
 impl Write for FaultWriter {
     fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
-        let mut bytes = self.bytes.borrow_mut();
+        let mut bytes = self.bytes.lock().unwrap();
         if bytes.len() >= self.limit {
             return Err(std::io::Error::other("injected disk write failure"));
         }
@@ -145,10 +145,10 @@ impl Write for FaultWriter {
 fn partial_write_and_flush_failures_keep_the_other_writer_running() {
     for flush in [false, true] {
         let (_dir, _one, roots) = fixture();
-        let f = RefCell::new(BTreeMap::new());
+        let f = Mutex::new(BTreeMap::new());
         let opts = options(&roots, &f, false, true);
-        let good = Rc::new(RefCell::new(Vec::new()));
-        let bad = Rc::new(RefCell::new(Vec::new()));
+        let good = Arc::new(Mutex::new(Vec::new()));
+        let bad = Arc::new(Mutex::new(Vec::new()));
         let mut writers = vec![
             (
                 FaultWriter {
@@ -170,10 +170,10 @@ fn partial_write_and_flush_failures_keep_the_other_writer_running() {
         write_chunk(&mut writers, b"first", &opts).unwrap();
         write_chunk(&mut writers, b"second", &opts).unwrap();
         flush_writers(&mut writers, &opts).unwrap();
-        assert_eq!(&*good.borrow(), b"firstsecond");
+        assert_eq!(&*good.lock().unwrap(), b"firstsecond");
         assert_eq!(writers.len(), 1);
-        assert!(f.borrow().contains_key(&roots[0]));
-        assert!(!f.borrow().contains_key(&roots[1]));
+        assert!(f.lock().unwrap().contains_key(&roots[0]));
+        assert!(!f.lock().unwrap().contains_key(&roots[1]));
     }
 }
 #[test]
@@ -181,7 +181,7 @@ fn a_partial_move_keeps_source_for_recovery() {
     let (_dir, one, roots) = fixture();
     fs::create_dir_all(&roots[0]).unwrap();
     fs::write(roots[0].join("card"), b"block").unwrap();
-    let f = RefCell::new(BTreeMap::new());
+    let f = Mutex::new(BTreeMap::new());
     let mut opts = options(&roots, &f, false, true);
     opts.mode = CopyMode::Move;
     copy_one_file(&one, &opts).unwrap();
@@ -239,7 +239,7 @@ fn stale_partials_remove_only_matching_dead_process_regular_files() {
     let symlink = parent.join(".one.bin.ditcopy-2147483647-8.partial");
     #[cfg(unix)]
     std::os::unix::fs::symlink(&other, &symlink).unwrap();
-    let failures = RefCell::new(BTreeMap::new());
+    let failures = Mutex::new(BTreeMap::new());
     let opts = options(&roots, &failures, false, true);
     assert_eq!(
         clean_stale_partials(&dest, &opts).unwrap(),
@@ -265,4 +265,108 @@ fn partial_pid_must_have_the_canonical_spelling() {
         partial_identity(Path::new(".a.txt.ditcopy-2147483000-1.partial")),
         Some(("a.txt".into(), 2147483000))
     );
+}
+
+#[test]
+fn hybrid_mixed_copy_and_verify_preserves_xxh3_counts() {
+    let (dir, _, roots) = fixture();
+    let sizes = [
+        0,
+        43,
+        CHUNK_SIZE as u64 + 13,
+        SMALL_FILE_BYTES - 1,
+        SMALL_FILE_BYTES,
+        4096,
+        SMALL_FILE_BYTES + 1,
+    ];
+    let files: Vec<_> = sizes
+        .iter()
+        .enumerate()
+        .map(|(index, &size)| {
+            let rel = PathBuf::from(format!("mixed/{index}.bin"));
+            let src = dir.join(format!("input-{index}"));
+            fs::write(&src, vec![index as u8 + 1; size as usize]).unwrap();
+            PlannedFile { src, rel, size }
+        })
+        .collect();
+    let failures = Mutex::new(BTreeMap::new());
+    let mut opts = options(&roots, &failures, false, false);
+    opts.writer_buffer_mib = 16;
+    opts.writer_total_buffer_mib = 48;
+    let mut cursor = 0;
+    let mut batches = Vec::new();
+    let mut copied = (0, 0);
+    while cursor < files.len() {
+        let count = small_batch_len(&files[cursor..], &opts, |_| true);
+        batches.push(count);
+        let results = if count == 0 {
+            vec![copy_one_file(&files[cursor], &opts)]
+        } else {
+            copy_small_batch(&files[cursor..cursor + count], &opts)
+        };
+        for result in results {
+            let file = &files[cursor];
+            let expected = crate::hash::hash_file(&file.src, HashAlgo::Xxh3).unwrap();
+            let FileOutcome::Copied {
+                bytes,
+                hash,
+                destinations,
+            } = result.unwrap()
+            else {
+                panic!("expected copied file");
+            };
+            assert_eq!(destinations, roots);
+            assert_eq!((hash, bytes), expected);
+            for root in &roots {
+                assert_eq!(
+                    crate::hash::hash_file(&root.join(&file.rel), HashAlgo::Xxh3).unwrap(),
+                    expected
+                );
+            }
+            copied.0 += 1;
+            copied.1 += bytes;
+            cursor += 1;
+        }
+    }
+    assert_eq!(batches, [4, 0, 1, 0]);
+    assert_eq!(copied, (files.len(), sizes.iter().sum()));
+    assert!(failures.lock().unwrap().is_empty());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn hybrid_batch_publishes_earlier_files_before_strict_failure() {
+    let (dir, first, roots) = fixture();
+    let blocker = roots[0].join("blocked.bin");
+    fs::create_dir_all(&blocker).unwrap();
+    let bad = PlannedFile {
+        src: first.src.clone(),
+        rel: PathBuf::from("blocked.bin"),
+        size: first.size,
+    };
+    let last = PlannedFile {
+        src: first.src.clone(),
+        rel: PathBuf::from("unpublished.bin"),
+        size: first.size,
+    };
+    let failures = Mutex::new(BTreeMap::new());
+    let opts = options(&roots, &failures, false, false);
+    let results = copy_small_batch(&[first, bad, last], &opts);
+    assert_eq!(results.len(), 2);
+    assert!(results[0].is_ok());
+    assert!(results[1].is_err());
+    assert!(roots.iter().all(|root| root.join("card/one.bin").is_file()));
+    assert!(
+        roots
+            .iter()
+            .all(|root| !root.join("unpublished.bin").exists())
+    );
+    assert_eq!(failures.lock().unwrap().len(), 1);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn the_default_copy_mode_is_noexist_so_nothing_is_overwritten_unless_asked() {
+    assert_eq!(CopyMode::default(), CopyMode::Noexist);
+    assert_eq!(CopyMode::default().as_str(), "noexist");
 }

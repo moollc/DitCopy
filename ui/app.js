@@ -11,6 +11,7 @@
     speed: document.getElementById("speed"),
     verify: document.getElementById("verify"),
     perfectVerify: document.getElementById("perfect-verify"),
+    parallelSmall: document.getElementById("parallel-small"),
     nonstop: document.getElementById("nonstop"),
     cascade: document.getElementById("cascade"),
     writeMhl: document.getElementById("write-mhl"),
@@ -150,6 +151,7 @@
       mode: el.mode.value,
       verify: el.verify.checked,
       perfectVerify: el.perfectVerify.checked,
+      parallelSmall: el.parallelSmall.checked,
       hash: el.hash.value,
       include: el.include.value.trim(),
       exclude: el.exclude.value.trim(),
@@ -190,6 +192,7 @@
     if (p.speed) el.speed.value = p.speed;
     if (typeof p.verify === "boolean") el.verify.checked = p.verify;
     if (typeof p.perfectVerify === "boolean") el.perfectVerify.checked = p.perfectVerify;
+    if (!isLocked()) el.parallelSmall.checked = p.parallelSmall !== false;
     if (typeof p.nonstop === "boolean") el.nonstop.checked = p.nonstop;
     if (typeof p.cascade === "boolean") el.cascade.checked = p.cascade;
     if (typeof p.writeMhl === "boolean") el.writeMhl.checked = p.writeMhl;
@@ -805,8 +808,8 @@
       destMemoryJob = job.id;
     }
     const eta = DitDest.etaView(job);
-    el.eta.textContent = eta.text;
-    el.etaNote.textContent = eta.note;
+    if (el.eta.textContent !== eta.text) el.eta.textContent = eta.text;
+    if (el.etaNote.textContent !== eta.note) el.etaNote.textContent = eta.note;
     const { rows } = DitDest.buildRows(job, destMemory, performance.now());
     const keep = new Set();
     for (const row of rows) {
@@ -932,17 +935,17 @@
   }
 
   let formFilledFor = null;
-  let draftRestored = false; // the form was filled from the remembered one, so a running job may replace it
+  let formRestored = false; // A running job can replace an automatically restored form.
   let lastRunning = null;
   function applyJob(job) {
     // A refresh, a second window or the native app opened mid-copy: show what is being copied.
     if (formFilledFor !== job.id) {
       formFilledFor = job.id;
-      if (DitJobForm.formIsEmpty(el.src.value, el.dest.value) || draftRestored) {
+      if (DitJobForm.formIsEmpty(el.src.value, el.dest.value) || formRestored) {
         const p = DitJobForm.jobToPreset(job);
         if (p) {
           applyPreset(p);
-          draftRestored = false;
+          formRestored = false;
         }
       }
     }
@@ -1071,17 +1074,16 @@
       });
     }
 
-    const events = job.events || [];
-    for (let i = seenEvents; i < events.length; i++) {
-      const ev = events[i];
-      if (ev.type === "error" || (ev.type === "file" && ev.status === "error")) {
-        const li = document.createElement("li");
-        li.textContent = ev.message || ev.error || ev.path || JSON.stringify(ev);
-        el.errors.appendChild(li);
-      }
+    // The status carries the errors and a count, not the whole event record (it was 5 MB on every poll for a big job).
+    const errors = job.errorEvents || [];
+    for (let i = seenEvents; i < errors.length; i++) {
+      const ev = errors[i];
+      const li = document.createElement("li");
+      li.textContent = ev.message || ev.error || ev.path || JSON.stringify(ev);
+      el.errors.appendChild(li);
     }
-    seenEvents = events.length;
-    const errorCount = el.errors.children.length;
+    seenEvents = errors.length;
+    const errorCount = job.errorTotal != null ? job.errorTotal : el.errors.children.length;
     el.errorsCount.textContent = errorCount ? String(errorCount) : "";
     if (errorCount && !el.errorsFold.dataset.opened) { el.errorsFold.open = true; el.errorsFold.dataset.opened = "1"; }
 
@@ -1099,6 +1101,7 @@
     const requesting = job.status === "pausing" || job.status === "stopping";
     const resumable = ["paused", "stopped", "incomplete"].includes(job.status) && !job.resumedBy;
     if (running !== lastRunning) { lastRunning = running; scheduleDriveRefresh(); loadHistory(); }
+    if (running) el.parallelSmall.checked = job.parallelSmall !== false;
     el.run.disabled = running;
     el.cancel.disabled = !running;
     el.pause.disabled = job.status !== "running";
@@ -1361,10 +1364,11 @@
     }
     showFolder(parent).catch((e) => (el.pickerNote.textContent = e.message));
   });
-  // A running job locks role and path edits; the boxes follow the run button.
+  // Path edits and the small-file option follow the run button's lock.
   new MutationObserver(() => {
     el.src.readOnly = isLocked();
     el.dest.readOnly = isLocked();
+    el.parallelSmall.disabled = isLocked();
     onPathsChanged();
   }).observe(el.run, { attributes: true, attributeFilter: ["disabled"] });
   el.volumesBtn.addEventListener("click", () => {
@@ -1386,14 +1390,14 @@
   });
 
   refreshHealth();
-  setInterval(refreshHealth, 10000);
-  setInterval(tickAge, 1000);
+  setInterval(refreshHealth, 10000); // leak-ok: lives as long as the page
+  setInterval(tickAge, 1000); // leak-ok: lives as long as the page
   attachRunning();
   loadHistory();
-  setInterval(attachRunning, 2000);
+  setInterval(attachRunning, 2000); // leak-ok: lives as long as the page
   loadVolumes().catch(() => {});
   loadDriveTargets().catch(() => {});
-  setInterval(() => {
+  setInterval(() => { // leak-ok: lives as long as the page
     loadVolumes().catch(() => {});
   }, 15000);
   loadPresets().catch(() => {});
@@ -1401,7 +1405,7 @@
   const saveDraft = (() => {
     let timer = null;
     return () => {
-      draftRestored = false;
+      formRestored = false;
       clearTimeout(timer);
       timer = setTimeout(() => DitDraft.write(window.localStorage, formBody(false)), 500);
     };
@@ -1409,10 +1413,20 @@
   document.addEventListener("input", saveDraft);
   document.addEventListener("change", saveDraft);
   try {
+    const jobParam = new URLSearchParams(window.location.search).get("job");
+    if (jobParam) {
+      api("/api/saved-jobs").then((d) => {
+        const match = (d.jobs || []).find((j) => j.name === jobParam);
+        if (match && !isLocked()) {
+          applyPreset(match.job || match);
+          formRestored = true;
+        }
+      }).catch(() => {});
+    }
     const last = DitDraft.read(window.localStorage);
     if (last && DitJobForm.formIsEmpty(el.src.value, el.dest.value)) {
       applyPreset(last);
-      draftRestored = true;
+      formRestored = true;
     }
   } catch {
     /* nothing remembered */

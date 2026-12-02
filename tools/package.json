@@ -1,0 +1,9 @@
+{
+  "name": "ditcopy-tools",
+  "private": true,
+  "description": "Developer tools for linting DitCopy. Not part of the program or the downloads.",
+  "devDependencies": {
+    "eslint": "^9.0.0",
+    "puppeteer-core": "^23.0.0"
+  }
+}

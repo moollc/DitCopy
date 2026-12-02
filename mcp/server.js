@@ -131,7 +131,7 @@ function jobPayloadFromArgs(args) {
   return {
     src: args.src,
     dest: args.dest,
-    mode: args.mode || "force",
+    mode: args.mode || "noexist",
     verify: args.verify !== false,
     perfectVerify: !!args.perfectVerify,
     hash: args.hash || "xxh3",
@@ -163,7 +163,7 @@ async function spawnLocalJob(payload) {
   const args = ["copy"];
   for (const s of payload.src) args.push("--src", s);
   for (const d of payload.dest) args.push("--dest", d);
-  args.push("--mode", payload.mode || "force");
+  args.push("--mode", payload.mode || "noexist");
   args.push("--verify", payload.verify === false ? "false" : "true");
   if (payload.nonstop) args.push("--nonstop");
   if (payload.confirm) args.push("--confirm");
@@ -179,6 +179,7 @@ async function spawnLocalJob(payload) {
     child: null,
   };
   localJobs.set(id, job);
+  if (localJobs.size > 50) localJobs.delete(localJobs.keys().next().value); // the oldest job is forgotten
 
   const child = spawn(ENGINE, args, {
     cwd: ROOT,

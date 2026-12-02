@@ -11,9 +11,11 @@
 const http = require("http");
 const { checkRequest } = require("./host-guard");
 const platform = require("./platform");
+const jobEvents = require("./job-events");
+const JOBS_IN_MEMORY = 200; // finished jobs older than this are forgotten by the server, their logs stay on disk
 const fs = require("fs");
 const path = require("path");
-const { spawn, execFile, execFileSync } = require("child_process");
+const { spawn, execFileSync } = require("child_process");
 const { URL } = require("url");
 const { safeEstimate: estimateJob } = require("./estimator");
 const { observeEstimatorBinding } = require("./estimator-signals");
@@ -83,7 +85,7 @@ const MIME = {
 };
 
 /** @type {Map<string, object>} */
-const jobs = new Map();
+const jobs = new Map(); // leak-ok: the oldest finished jobs are forgotten by jobEvents.pruneOldest after every job and at start
 const driveEject = createDriveEjectService();
 
 /** @type {Set<string>} */
@@ -160,12 +162,20 @@ function makeJobId() {
 
 function appendJobLog(jobId, event) {
   ensureDirs();
-  const line = JSON.stringify(event) + "\n";
-  fs.appendFileSync(path.join(LOGS_DIR, `${jobId}.jsonl`), line, "utf8");
+  appendJobLogLines(jobId, JSON.stringify(event) + "\n");
+}
+
+function appendJobLogLines(jobId, lines) {
+  if (lines) fs.appendFileSync(path.join(LOGS_DIR, `${jobId}.jsonl`), lines, "utf8");
 }
 
 function checkpointPath(jobId) {
   return path.join(LOGS_DIR, `${jobId}.checkpoint.json`);
+}
+
+function checkpointExists(jobId) {
+  const file = checkpointPath(jobId);
+  return fs.existsSync(file) || fs.existsSync(`${file}.journal`);
 }
 
 function controlPath(jobId) {
@@ -395,11 +405,12 @@ function postProcessJob(job) {
     appendJobLog(job.id, ev);
     pushActivity(job, "error", text);
   };
-  const files = collectCopiedFiles(job);
-  try {
-    writeCheckpoint(job);
-  } catch (e) {
-    failed("checkpoint write failed", e);
+  if (!engineHas("checkpoint")) {
+    try {
+      writeCheckpoint(job);
+    } catch (e) {
+      failed("checkpoint write failed", e);
+    }
   }
   if (job.writeMhl) {
     for (const d of destinations.completed(job)) {
@@ -412,7 +423,7 @@ function postProcessJob(job) {
   }
   if (job.writeReport) {
     try {
-      const r = writeReports(job, files);
+      const r = writeReports(job, collectCopiedFiles(job));
       reports.html = r.html;
       reports.txt = r.txt;
     } catch (e) {
@@ -485,7 +496,8 @@ function liveState(job) {
   return "Copying";
 }
 
-function jobPublic(job) {
+function jobPublic(job, { allEvents = false } = {}) {
+  const errors = jobEvents.errorEvents(job.events);
   return {
     id: job.id,
     status: job.status,
@@ -502,6 +514,8 @@ function jobPublic(job) {
     mode: job.mode,
     verify: job.verify,
     perfectVerify: job.perfectVerify,
+    parallelSmall: job.parallelSmall !== false,
+    volumeBindings: job.volumeBindings || [],
     hash: job.hash,
     include: job.include,
     exclude: job.exclude,
@@ -536,7 +550,11 @@ function jobPublic(job) {
     estimate: job.estimate || null,
     destination_results: Object.values(job.destinationResults || {}),
     status_detail: destinations.describe(job),
-    events: job.events,
+    // The page only needs the errors and a count. ?events=all returns the whole record for tools that want it.
+    events: allEvents ? job.events : undefined,
+    errorEvents: errors.list,
+    errorTotal: errors.total,
+    eventCount: job.events.length,
     reports: job.reports,
     checkpointPath: job.checkpointPath || null,
     cascadeNote: job.cascade
@@ -552,19 +570,12 @@ async function listVolumes() {
 }
 
 /** The source and destination rules for every way a job arrives. Returns a 400 body or null. */
-async function refuseBadJob(fields, { requireVolumeBindings = false } = {}) {
+async function refuseBadJob(fields, { autoBindVolumes = true } = {}) {
   const entries = await volumes.loadDf({ refresh: true });
-  const { errors } = volumes.validateStart(fields, { appDir: ROOT, entries, requireVolumeBindings });
-  return errors.length ? { error: errors.join(". "), errors } : null;
-}
-
-async function captureJobVolumeBindings(fields) {
-  fields.volumeBindings = volumes.captureBindings(
-    [...(fields.src || []), ...(fields.dest || [])],
-    fields.volumeBindings,
-    await volumes.loadDf(),
-  );
-  return fields;
+  const result = volumes.validateStart(fields, { appDir: ROOT, entries, autoBindVolumes });
+  if (result.errors.length) return { error: result.errors.join(". "), errors: result.errors };
+  fields.volumeBindings = result.volumeBindings;
+  return null;
 }
 
 function rebaseVolumePath(input, oldRoot, newRoot) {
@@ -594,7 +605,9 @@ async function resumeVolumeCheck(previous) {
       return { error: `The saved drive identity for ${target} has no volume UUID. Choose the source and destination drives again in a new job; this saved checkpoint cannot be resumed safely.` };
     }
     if (current && current.identity === saved.identity) continue;
-    const candidate = mounted.find((volume) => volume.identity === saved.identity && !volume.startup);
+    const candidates = mounted.filter((volume) => volume.identity === saved.identity && !volume.startup);
+    if (candidates.length > 1) return { error: `The saved drive identity for ${target} matches multiple mounted drives.` };
+    const candidate = candidates[0];
     if (!candidate) {
       const name = saved.name || path.basename(saved.root || target) || "The drive";
       return { error: `${name} is not connected or has changed; reconnect the original drive and press Resume.` };
@@ -682,13 +695,14 @@ const SYSTEM_JUNK = [".DS_Store", "._*", ".Spotlight-V100", "**/.Spotlight-V100/
 function normalizeJobBody(body) {
   const src = Array.isArray(body.src) ? body.src.filter(Boolean) : [];
   const dest = Array.isArray(body.dest) ? body.dest.filter(Boolean) : [];
-  const mode = body.mode || "force";
+  const mode = body.mode || "noexist";
   return {
     src,
     dest,
     mode,
     verify: body.verify !== false,
     perfectVerify: !!body.perfectVerify,
+    parallelSmall: body.parallelSmall !== false,
     hash: HASH_TYPES.has(body.hash) ? body.hash : "xxh3",
     include: body.include != null ? String(body.include) : "",
     exclude: body.exclude != null ? String(body.exclude) : "",
@@ -723,6 +737,7 @@ function buildEngineArgs(job, srcList, destList) {
   args.push("--mode", job.mode);
   args.push("--verify", job.verify ? "true" : "false");
 
+  if (job.parallelSmall && engineHas("parallel-small")) args.push("--parallel-small");
   if (job.perfectVerify && engineHas("perfect-verify")) args.push("--perfect-verify");
   if (job.hash && job.hash !== "xxh3" && engineHas("hash")) {
     args.push("--hash", job.hash);
@@ -763,7 +778,7 @@ function buildEngineArgs(job, srcList, destList) {
 
   if (job.resumeFrom) {
     const resumeCp = checkpointPath(job.resumeFrom);
-    if (fs.existsSync(resumeCp) && engineHas("resume-checkpoint")) {
+    if (checkpointExists(job.resumeFrom) && engineHas("resume-checkpoint")) {
       args.push("--resume-checkpoint", resumeCp);
     }
   }
@@ -776,32 +791,25 @@ function ingestStdoutLine(job, line) {
   let ev;
   try {
     ev = JSON.parse(line);
+    if (typeof ev?.type !== "string") ev = { type: "raw", line };
   } catch {
     ev = { type: "raw", line };
   }
   job.events.push(ev);
-  appendJobLog(job.id, ev);
   if (ev.type === "speed_sample") {
     job.speedSamples ||= [];
     job.speedSamples.push(ev);
     if (job.speedSamples.length > 500) job.speedSamples.shift();
   }
-  destinations.recordDestinations(job, ev);
+  const destinationUpdate = ev.destinationStates != null || ev.type === "destination_error" || ev.type === "done";
+  if (destinationUpdate) destinations.recordDestinations(job, ev);
   noteActivity(job);
   if (ev.type === "progress") {
-    // Merge so the planned totals from the start event survive.
-    job.progress = {
-      ...(job.progress || {}),
-      copied_files: ev.copied_files,
-      copied_bytes: ev.copied_bytes,
-      current: ev.current,
-      speed_bps: ev.speed_bps,
-      verified_bytes: ev.verified_bytes,
-      destination_states: ev.destinationStates,
-      destination_count: ev.destinationCount,
-      slowest_destination_id: ev.slowestDestinationId,
-      slowest_destination_rate_bps: ev.slowestDestinationRateBps,
-    };
+    const progress = (job.progress ||= {});
+    progress.copied_files = ev.copied_files;
+    progress.copied_bytes = ev.copied_bytes;
+    progress.current = ev.current;
+    progress.speed_bps = ev.speed_bps;
     pushActivity(job, "info", `Working on ${ev.current}`);
   } else if (ev.type === "start") {
     job.pass += 1;
@@ -819,15 +827,18 @@ function ingestStdoutLine(job, line) {
       phase_total: null,
       phase_rate_bps: null,
       phase_elapsed_ms: null,
-      destination_states: ev.destinationStates || [],
+      destination_states: Object.values(job.destinationResults || {}),
       destination_count: ev.destinationCount || job.dest.length,
       slowest_destination_id: null,
       slowest_destination_rate_bps: null,
     };
+    job.estimate = estimateJob(job, Date.now());
     pushActivity(job, "info", `Planned ${ev.files} files, ${fmtBytes(ev.bytes)}`);
   } else if (ev.type === "job_state" && ["paused", "stopped"].includes(ev.state)) {
-    job.status = ev.state;
-    pushActivity(job, "info", `Job ${ev.state} after current file`);
+    if (!job.cancelRequested && job.status !== "cancelled") {
+      job.boundaryState = ev.state;
+      pushActivity(job, "info", `Job ${ev.state} after current file`);
+    }
   } else if (ev.type === "done") {
     job.summary = ev;
     job.engineDone = true;
@@ -847,37 +858,40 @@ function ingestStdoutLine(job, line) {
     } else {
       pushActivity(job, what === "error" ? "error" : "file", `${what}: ${ev.path}${why}`);
       // One record per planned source file (copied, skipped, error or planned delete): the completed tally.
-      const prev = job.progress || {};
-      job.progress = {
-        ...prev,
-        done_files: (prev.done_files || 0) + 1,
-        done_bytes: (prev.done_bytes || 0) + (Number(ev.bytes) || 0),
-      };
+      const progress = (job.progress ||= {});
+      progress.done_files = (progress.done_files || 0) + 1;
+      progress.done_bytes = (progress.done_bytes || 0) + (Number(ev.bytes) || 0);
+      if (what === "verified" && ev.error === "resume validation passed") {
+        progress.phase = "resume_validation";
+      } else if (progress.phase === "resume_validation") {
+        progress.phase = null;
+      }
     }
   } else if (ev.type === "raw") {
     pushActivity(job, "raw", ev.line);
   }
-  if (job.progress && ev.type !== "progress" && ev.type !== "start") {
-    const prev = job.progress;
-    job.progress = {
-      ...prev,
-      ...(ev.copied_bytes != null ? { copied_bytes: ev.copied_bytes } : {}),
-      ...(ev.verified_bytes != null ? { verified_bytes: ev.verified_bytes } : {}),
-      ...(ev.destinationStates != null ? { destination_states: ev.destinationStates } : {}),
-      ...(ev.destinationCount != null ? { destination_count: ev.destinationCount } : {}),
-      ...(ev.slowestDestinationId !== undefined ? { slowest_destination_id: ev.slowestDestinationId } : {}),
-      ...(ev.slowestDestinationRateBps !== undefined ? { slowest_destination_rate_bps: ev.slowestDestinationRateBps } : {}),
-      ...(["phase", "phase_progress", "heartbeat"].includes(ev.type) ? {
-        phase: ev.phase,
-        phase_bytes: ev.bytesDone,
-        phase_total: ev.bytesTotal,
-        phase_rate_bps: ev.phaseRateBps,
-        phase_elapsed_ms: ev.phaseElapsedMs,
-        phase_status: ev.status,
-      } : {}),
-    };
+  const progress = job.progress;
+  if (progress && ev.type !== "start") {
+    if (ev.copied_bytes != null) progress.copied_bytes = ev.copied_bytes;
+    if (ev.verified_bytes != null) progress.verified_bytes = ev.verified_bytes;
+    if (destinationUpdate) progress.destination_states = Object.values(job.destinationResults);
+    if (ev.destinationCount != null) progress.destination_count = ev.destinationCount;
+    if (ev.slowestDestinationId !== undefined) progress.slowest_destination_id = ev.slowestDestinationId;
+    if (ev.slowestDestinationRateBps !== undefined) progress.slowest_destination_rate_bps = ev.slowestDestinationRateBps;
+    if (ev.type === "phase" || ev.type === "phase_progress" || ev.type === "heartbeat") {
+      progress.phase = ev.phase;
+      progress.phase_bytes = ev.bytesDone;
+      progress.phase_total = ev.bytesTotal;
+      progress.phase_rate_bps = ev.phaseRateBps;
+      progress.phase_elapsed_ms = ev.phaseElapsedMs;
+      progress.phase_status = ev.status;
+    }
+    if (ev.type === "done") {
+      progress.copied_files = ev.copied_files ?? progress.copied_files;
+      progress.copied_bytes = ev.bytes ?? progress.copied_bytes;
+    }
   }
-  if (job.progress && job.destinationResults) job.progress.destination_states = Object.values(job.destinationResults);
+  return ev.type === "raw" ? JSON.stringify(ev) : line;
 }
 
 function runEngineOnce(job, srcList, destList) {
@@ -896,12 +910,16 @@ function runEngineOnce(job, srcList, destList) {
     child.stdout.setEncoding("utf8");
     child.stdout.on("data", (chunk) => {
       stdoutBuf += chunk;
-      let idx;
-      while ((idx = stdoutBuf.indexOf("\n")) >= 0) {
-        const line = stdoutBuf.slice(0, idx).trim();
-        stdoutBuf = stdoutBuf.slice(idx + 1);
-        ingestStdoutLine(job, line);
+      let start = 0;
+      let end;
+      let log = "";
+      while ((end = stdoutBuf.indexOf("\n", start)) !== -1) {
+        const line = stdoutBuf.slice(start, end).trim();
+        if (line) log += ingestStdoutLine(job, line) + "\n";
+        start = end + 1;
       }
+      stdoutBuf = stdoutBuf.slice(start);
+      appendJobLogLines(job.id, log);
     });
 
     let stderrBuf = "";
@@ -928,13 +946,17 @@ function runEngineOnce(job, srcList, destList) {
 
     child.on("close", (code, signal) => {
       if (stdoutBuf.trim()) {
-        ingestStdoutLine(job, stdoutBuf.trim());
+        appendJobLogLines(job.id, ingestStdoutLine(job, stdoutBuf.trim()) + "\n");
       }
       if (stderrPending.trim()) {
         ingestStderrLine(job, stderrPending);
         stderrPending = "";
       }
       job.child = null;
+      if (code === 0) {
+        if (job.cancelRequested) job.status = "cancelled";
+        else if (job.boundaryState) job.status = job.boundaryState;
+      }
       if (stderrBuf.trim() && code !== 0) {
         job.lastError = job.lastError || stderrBuf.trim().slice(0, 2000);
       }
@@ -966,7 +988,7 @@ async function startEngineJob(job) {
   const logPath = path.join(LOGS_DIR, `${job.id}.jsonl`);
   fs.writeFileSync(logPath, "", "utf8");
   appendJobLog(job.id, { type: "job_created", metadata: Object.fromEntries([
-    "src", "dest", "mode", "verify", "perfectVerify", "hash", "include", "exclude",
+    "src", "dest", "mode", "verify", "perfectVerify", "parallelSmall", "hash", "include", "exclude",
     "minSize", "maxSize", "fromDate", "toDate", "speed", "diskMode", "nonstop",
     "confirm", "cascade", "writeMhl", "writeReport", "keepAwake", "resumeFrom",
     "jobName", "testDriveSpeed", "cooldownSeconds", "cooldownEveryGb", "cooldownDropPercent", "volumeBindings", "createdAt",
@@ -1102,7 +1124,7 @@ async function startEngineJob(job) {
     job.status = engineClean && job.finalizeErrors.length === 0 ? "done" : "done_with_errors";
   } else if (
     (Number(job.summary?.source_errors) > 0 || Object.keys(job.summary?.failed_destinations || {}).length > 0) &&
-    fs.existsSync(checkpointPath(job.id))
+    checkpointExists(job.id)
   ) {
     job.status = "incomplete";
     job.error ||= "A source or destination read/write failed. Reconnect or fix the affected drive and resume to revalidate completed files.";
@@ -1114,6 +1136,13 @@ async function startEngineJob(job) {
   }
   job.estimate = estimateJob(job, Date.now());
   writeFinishedLog(job);
+}
+
+/** Called when a job ends: its bulk progress events leave memory (the log has them) and very old jobs are forgotten. */
+function releaseFinished(job) {
+  job.events = jobEvents.trimBulkEvents(job.events);
+  if (Array.isArray(job.speedSamples) && job.speedSamples.length > 600) job.speedSamples = job.speedSamples.slice(-600);
+  jobEvents.pruneOldest(jobs, JOBS_IN_MEMORY, (j) => ["running", "queued", "pausing", "stopping"].includes(j.status));
 }
 
 function writeFinishedLog(job) {
@@ -1133,6 +1162,7 @@ function writeFinishedLog(job) {
     destinationResults: job.destinationResults, completedDestinations: job.completedDestinations,
     driveLinks: job.driveLinks, speedSamples: job.speedSamples, speedTestResults: job.speedTestResults,
   });
+  releaseFinished(job);
 }
 
 function sanitizeJobName(name) {
@@ -1387,11 +1417,12 @@ async function handleApi(req, res, pathname, searchParams) {
       return json(res, 400, { error: e.message });
     }
     const fields = normalizeJobBody(body);
-    const entries = await volumes.loadDf();
-    const result = volumes.validateJob(fields, { appDir: ROOT, entries });
+    const entries = await volumes.loadDf({ refresh: true });
+    const result = volumes.validateJob(fields, { appDir: ROOT, entries, autoBindVolumes: true });
     const out = {
       errors: result.errors,
       warnings: result.warnings,
+      volumeBindings: result.volumeBindings,
       src: result.src.map(({ input, resolved, exists }) => ({ input, resolved, exists })),
       dest: result.dest.map(({ input, resolved, exists }) => ({ input, resolved, exists })),
       scan: null,
@@ -1434,6 +1465,7 @@ async function handleApi(req, res, pathname, searchParams) {
     if (!name) return json(res, 400, { error: "name required" });
     ensureDirs();
     const fields = normalizeJobBody(body);
+    fields.volumeBindings = volumes.bindJobVolumes(fields, await volumes.loadDf({ refresh: true }));
     const saved = {
       name,
       ...fields,
@@ -1473,9 +1505,8 @@ async function handleApi(req, res, pathname, searchParams) {
     if (!fs.existsSync(ENGINE)) {
       return json(res, 500, { error: "engine binary missing", engine: ENGINE });
     }
-    const refusal = await refuseBadJob(merged, { requireVolumeBindings: true });
+    const refusal = await refuseBadJob(merged);
     if (refusal) return json(res, 400, refusal);
-    await captureJobVolumeBindings(merged);
     const job = createJobFromFields(merged);
     return json(res, 201, { id: job.id, status: job.status, from: name });
   }
@@ -1548,7 +1579,7 @@ async function handleApi(req, res, pathname, searchParams) {
   if (req.method === "GET" && jobMatch) {
     const job = jobs.get(jobMatch[1]);
     if (!job) return json(res, 404, { error: "job not found" });
-    return json(res, 200, jobPublic(job));
+    return json(res, 200, jobPublic(job, { allEvents: searchParams.get("events") === "all" }));
   }
 
   if (req.method === "POST" && pathname === "/api/jobs") {
@@ -1573,9 +1604,8 @@ async function handleApi(req, res, pathname, searchParams) {
     if (!fs.existsSync(ENGINE)) {
       return json(res, 500, { error: "engine binary missing", engine: ENGINE });
     }
-    const refusal = await refuseBadJob(fields, { requireVolumeBindings: true });
+    const refusal = await refuseBadJob(fields);
     if (refusal) return json(res, 400, refusal);
-    await captureJobVolumeBindings(fields);
 
     const job = createJobFromFields(fields);
     return json(res, 201, { id: job.id, status: job.status });
@@ -1621,7 +1651,7 @@ async function handleApi(req, res, pathname, searchParams) {
       if (!previous.src?.length || !previous.dest?.length) {
         return json(res, 409, { error: "saved job paths are unavailable; configure the job again" });
       }
-      if (!fs.existsSync(checkpointPath(previous.id))) {
+      if (!checkpointExists(previous.id)) {
         return json(res, 409, { error: "checkpoint is missing; configure a new job" });
       }
 
@@ -1647,10 +1677,9 @@ async function handleApi(req, res, pathname, searchParams) {
         fields.cascade = false;
         fields.retryFailed = true;
       }
-      const refusal = await refuseBadJob(fields, { requireVolumeBindings: true });
+      const refusal = await refuseBadJob(fields, { autoBindVolumes: false });
       if (refusal) return json(res, 409, { error: refusal.error, errors: refusal.errors });
-      await captureJobVolumeBindings(fields);
-      const job = createJobFromFields(fields);
+        const job = createJobFromFields(fields);
       markJobResumed(previous, job);
       return json(res, 201, {
         id: job.id,
@@ -1670,19 +1699,24 @@ async function handleApi(req, res, pathname, searchParams) {
   if (req.method === "POST" && cancelMatch) {
     const job = jobs.get(cancelMatch[1]);
     if (!job) return json(res, 404, { error: "job not found" });
-    if (job.child && !job.child.killed) {
-      job.status = "cancelled";
+    if (job.child && !job.child.killed && !job.cancelRequested) {
       try {
-        job.child.kill("SIGTERM");
+        if (engineHas("control-file")) {
+          writeControlRequest(job, "stop");
+          job.cancelRequested = true;
+          job.status = "stopping";
+        } else {
+          job.child.kill("SIGTERM");
+          job.status = "cancelled";
+        }
       } catch (e) {
         return json(res, 500, { error: e.message });
       }
-      stopCaffeinate(job);
       const ev = { type: "error", message: "cancelled by user" };
       job.events.push(ev);
       appendJobLog(job.id, ev);
       pushActivity(job, "error", "cancelled by user");
-      return json(res, 200, { id: job.id, status: "cancelled" });
+      return json(res, 200, { id: job.id, status: job.status });
     }
     return json(res, 200, { id: job.id, status: job.status, message: "not running" });
   }
@@ -1692,7 +1726,7 @@ async function handleApi(req, res, pathname, searchParams) {
 
 const server = http.createServer(async (req, res) => {
   try {
-    const refused = checkRequest(req, PORT);
+    const refused = checkRequest(req, server.address()?.port || PORT);
     if (refused) return json(res, 403, { error: `refused: ${refused}` });
     const u = new URL(req.url || "/", `http://${HOST}:${PORT}`);
     const pathname = u.pathname;
@@ -1717,21 +1751,30 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
-ensureDirs();
-restoreFinishedJobs(LOGS_DIR, jobs);
-probeEngineFlags();
-setInterval(() => {
-  const now = Date.now();
-  for (const job of jobs.values()) {
-    if (job.status === "running") {
-      const reset = observeEstimatorBinding(job, now);
-      if (reset) { job.events.push(reset); appendJobLog(job.id, reset); }
-      job.estimate = estimateJob(job, now);
+if (require.main === module) {
+  ensureDirs();
+  restoreFinishedJobs(LOGS_DIR, jobs);
+  for (const restored of jobs.values()) restored.events = jobEvents.trimBulkEvents(restored.events);
+  jobEvents.pruneOldest(jobs, JOBS_IN_MEMORY, () => false);
+  probeEngineFlags();
+  setInterval(() => {
+    const now = Date.now();
+    for (const job of jobs.values()) {
+      if (job.status === "running") {
+        if (!job.estimatorBindingAt || now - job.estimatorBindingAt >= 1000) {
+          job.estimatorBindingAt = now;
+          const reset = observeEstimatorBinding(job, now);
+          if (reset) { job.events.push(reset); appendJobLog(job.id, reset); }
+        }
+        job.estimate = estimateJob(job, now);
+      }
     }
-  }
-}, 1000).unref();
-server.listen(PORT, HOST, () => {
-  console.log(`DitCopy server http://${HOST}:${PORT} (phase 2+3)`);
-  console.log(`engine: ${ENGINE} exists=${fs.existsSync(ENGINE)}`);
-  console.log(`engine flags: ${[...engineFlags].sort().join(", ") || "(none)"}`);
-});
+  }, 500).unref();
+  server.listen(PORT, HOST, () => {
+    console.log(`DitCopy server http://${HOST}:${PORT} (phase 2+3)`);
+    console.log(`engine: ${ENGINE} exists=${fs.existsSync(ENGINE)}`);
+    console.log(`engine flags: ${[...engineFlags].sort().join(", ") || "(none)"}`);
+  });
+}
+
+module.exports = { server, normalizeJobBody, buildEngineArgs };

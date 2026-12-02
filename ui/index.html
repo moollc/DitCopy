@@ -43,8 +43,8 @@
         <div class="field">
           <label for="mode">Mode</label>
           <select id="mode">
+            <option value="noexist" selected>No exist (skip if present, default)</option>
             <option value="force">Force overwrite</option>
-            <option value="noexist">No exist (skip if present)</option>
             <option value="diff">Diff (size/date)</option>
             <option value="newer">Newer</option>
             <option value="sync">Sync (destructive)</option>
@@ -77,6 +77,7 @@
       <div class="checks grid-checks">
         <label class="check"><input type="checkbox" id="verify" checked /> Verify</label>
         <label class="check"><input type="checkbox" id="perfect-verify" /> Perfect verify</label>
+        <label class="check"><input type="checkbox" id="parallel-small" checked /> Parallelize small files (&lt; 16 MB)</label>
         <label class="check"><input type="checkbox" id="nonstop" checked /> Nonstop on errors</label>
         <label class="check"><input type="checkbox" id="cascade" /> Cascade (src→dest0 then src→rest)</label>
         <label class="check"><input type="checkbox" id="write-mhl" checked /> Write MHL</label>
@@ -163,7 +164,7 @@
         <button type="button" id="btn-run" class="primary">Execute</button>
         <button type="button" id="btn-pause" disabled>Pause after file</button>
         <button type="button" id="btn-stop" class="danger" disabled>Stop after file</button>
-        <button type="button" id="btn-cancel" class="danger" disabled>Cancel now</button>
+        <button type="button" id="btn-cancel" class="danger" disabled>Cancel job</button>
         <button type="button" id="btn-resume" class="primary hidden" disabled>Resume</button>
         <button type="button" id="btn-retry-failed" class="primary hidden" disabled>Retry failed destinations</button>
         <button type="button" id="btn-volumes">Refresh volumes</button>

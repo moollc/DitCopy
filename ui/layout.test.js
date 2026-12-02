@@ -72,3 +72,25 @@ test("sizes use the decimal units drives and Finder use", () => {
   assert.match(app, /v >= 1000/, "the page counts in thousands");
   assert.doesNotMatch(app, /v >= 1024/, "not in 1024s labelled GB");
 });
+
+test("the small-file checkbox is checked by default, saved, restored and locked", () => {
+  assert.match(html, /<input type="checkbox" id="parallel-small" checked \/> Parallelize small files \(&lt; 16 MB\)/);
+  assert.match(app, /parallelSmall: document\.getElementById\("parallel-small"\)/);
+  assert.match(app, /parallelSmall: el\.parallelSmall\.checked/, "formBody sends and saves the option");
+  assert.match(app, /DitDraft\.write\(window\.localStorage, formBody\(false\)\)/);
+  assert.match(app, /el\.parallelSmall\.checked = p\.parallelSmall !== false/, "presets restore both settings");
+  assert.match(app, /applyPreset\(match\.job \|\| match\)/, "saved jobs use the preset path");
+  assert.match(app, /el\.parallelSmall\.disabled = isLocked\(\)/);
+});
+
+test("the mode list starts on the safe default (noexist) and still offers force overwrite", () => {
+  const select = html.match(/<select id="mode">([\s\S]*?)<\/select>/)[1];
+  const values = [...select.matchAll(/<option value="([^"]+)"([^>]*)>/g)].map((m) => ({ value: m[1], selected: /\bselected\b/.test(m[2]) }));
+  assert.strictEqual(values[0].value, "noexist", "the first option, which the page shows on a fresh load, is noexist");
+  assert.ok(values[0].selected, "noexist is explicitly selected");
+  assert.deepStrictEqual(values.filter((v) => v.selected).map((v) => v.value), ["noexist"]);
+  assert.ok(values.some((v) => v.value === "force"), "force overwrite stays selectable");
+  for (const f of ["camera-dual", "camera-triple"]) {
+    assert.strictEqual(JSON.parse(fs.readFileSync(path.join(__dirname, "..", "presets", `${f}.json`), "utf8")).mode, "noexist", `${f} preset`);
+  }
+});
