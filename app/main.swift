@@ -5,6 +5,40 @@ import Cocoa
 import UserNotifications
 import WebKit
 
+final class DockProgressView: NSView {
+    var progress: CGFloat = 0
+    var active = false
+    var phase: CGFloat = 0
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard let icon = NSApp.applicationIconImage else { return }
+        let bounds = self.bounds.insetBy(dx: 5, dy: 5)
+        icon.draw(in: bounds)
+        let center = CGPoint(x: bounds.midX, y: bounds.midY)
+        let radius = min(bounds.width, bounds.height) * 0.47
+        let track = NSBezierPath()
+        track.lineWidth = 4
+        track.appendArc(withCenter: center, radius: radius, startAngle: 0, endAngle: 360)
+        NSColor.black.withAlphaComponent(0.22).setStroke()
+        track.stroke()
+
+        let arc = NSBezierPath()
+        arc.lineWidth = 4
+        arc.lineCapStyle = .round
+        arc.appendArc(withCenter: center, radius: radius, startAngle: 90,
+                      endAngle: 90 - 360 * min(1, max(0, progress)))
+        NSColor.systemGreen.setStroke()
+        arc.stroke()
+
+        if active {
+            let angle = (90 - phase * 360) * .pi / 180
+            let dot = CGPoint(x: center.x + cos(angle) * radius, y: center.y + sin(angle) * radius)
+            NSColor.white.setFill()
+            NSBezierPath(ovalIn: NSRect(x: dot.x - 3, y: dot.y - 3, width: 6, height: 6)).fill()
+        }
+    }
+}
+
 let port = ProcessInfo.processInfo.environment["DITCOPY_PORT"] ?? "34826"
 let baseURL = URL(string: "http://127.0.0.1:\(port)")!
 
@@ -22,14 +56,17 @@ func rootFolder() -> URL {
     return Bundle.main.bundleURL.deletingLastPathComponent().deletingLastPathComponent()
 }
 
-final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUIDelegate, WKNavigationDelegate, UNUserNotificationCenterDelegate {
+final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUIDelegate, WKNavigationDelegate, UNUserNotificationCenterDelegate, WKScriptMessageHandler {
     var window: NSWindow!
     var web: WKWebView!
     var running = Set<String>()
     var timer: Timer?
+    let dockProgressView = DockProgressView(frame: NSRect(x: 0, y: 0, width: 128, height: 128))
+    var dockProgressTimer: Timer?
 
     func applicationDidFinishLaunching(_ n: Notification) {
         let cfg = WKWebViewConfiguration()
+        cfg.userContentController.add(self, name: "dockProgress")
         web = WKWebView(frame: .zero, configuration: cfg)
         web.uiDelegate = self
         web.navigationDelegate = self
@@ -138,6 +175,31 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUIDelegate
     }
 
     @objc func reload() { web.reload() }
+
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        guard message.name == "dockProgress", let body = message.body as? [String: Any],
+              let active = body["active"] as? Bool, let value = body["progress"] as? Double,
+              value.isFinite else { return }
+        DispatchQueue.main.async {
+            self.dockProgressView.active = active
+            self.dockProgressView.progress = CGFloat(min(1, max(0, value)))
+            if active {
+                if self.dockProgressTimer == nil {
+                    self.dockProgressTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 30.0, repeats: true) { [weak self] _ in
+                        guard let self else { return }
+                        self.dockProgressView.phase = (self.dockProgressView.phase + 1.0 / 90.0).truncatingRemainder(dividingBy: 1)
+                        NSApp.dockTile.display()
+                    }
+                }
+                NSApp.dockTile.contentView = self.dockProgressView
+            } else {
+                self.dockProgressTimer?.invalidate()
+                self.dockProgressTimer = nil
+                NSApp.dockTile.contentView = nil
+            }
+            NSApp.dockTile.display()
+        }
+    }
 
     // The server and engine outlive this window, so jobs keep running when it closes.
     func startServer(_ done: @escaping (Bool) -> Void) {

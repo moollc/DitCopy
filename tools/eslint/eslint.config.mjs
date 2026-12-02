@@ -9,7 +9,7 @@ const node = {
   AbortController: "readonly", structuredClone: "readonly", globalThis: "readonly",
 };
 const browser = {
-  window: "readonly", document: "readonly", self: "readonly", fetch: "readonly", performance: "readonly", console: "readonly", alert: "readonly",
+  window: "readonly", EventSource: "readonly", document: "readonly", self: "readonly", fetch: "readonly", performance: "readonly", console: "readonly", alert: "readonly",
   setTimeout: "readonly", clearTimeout: "readonly", setInterval: "readonly", clearInterval: "readonly", URL: "readonly", URLSearchParams: "readonly",
   Notification: "readonly", localStorage: "readonly", location: "readonly", module: "writable", DitDest: "readonly", DitRoles: "readonly", DitAttach: "readonly",
   DitJobForm: "readonly", DitDraft: "readonly", globalThis: "readonly", MutationObserver: "readonly", navigator: "readonly",

@@ -937,6 +937,44 @@
   let formFilledFor = null;
   let formRestored = false; // A running job can replace an automatically restored form.
   let lastRunning = null;
+  const faviconLink = document.querySelector('link[rel="icon"]');
+  const originalFavicon = faviconLink && faviconLink.href;
+  let faviconImage = null;
+
+  function updateDockProgress(active, progress) {
+    const value = Math.min(1, Math.max(0, Number.isFinite(progress) ? progress : 0));
+    window.webkit?.messageHandlers?.dockProgress?.postMessage({ active, progress: value });
+    if (!faviconLink) return;
+    if (!active) { faviconLink.href = originalFavicon; return; }
+    if (!faviconImage) {
+      faviconImage = new window.Image();
+      faviconImage.onload = () => drawFavicon(value);
+      faviconImage.src = originalFavicon;
+    }
+    drawFavicon(value);
+  }
+
+  function drawFavicon(progress) {
+    if (!faviconLink || !faviconImage || !faviconImage.complete) return;
+    const canvas = document.createElement("canvas");
+    canvas.width = 64;
+    canvas.height = 64;
+    const context = canvas.getContext("2d");
+    if (!context) return;
+    context.drawImage(faviconImage, 8, 8, 48, 48);
+    context.beginPath();
+    context.arc(32, 32, 29, 0, Math.PI * 2);
+    context.strokeStyle = "rgba(0,0,0,.22)";
+    context.lineWidth = 4;
+    context.stroke();
+    context.beginPath();
+    context.arc(32, 32, 29, -Math.PI / 2, -Math.PI / 2 + progress * Math.PI * 2);
+    context.strokeStyle = "#20a653";
+    context.lineWidth = 4;
+    context.lineCap = "round";
+    context.stroke();
+    faviconLink.href = canvas.toDataURL("image/png");
+  }
   function applyJob(job) {
     // A refresh, a second window or the native app opened mid-copy: show what is being copied.
     if (formFilledFor !== job.id) {
@@ -953,6 +991,11 @@
     el.jobMeta.textContent =
       `${job.id} · ${job.status}` + (otherRunning > 0 ? ` · ${otherRunning} other running` : "");
     const p = job.progress || {};
+    const dockActive = ["running", "queued", "pausing", "stopping", "verifying"].includes(job.status);
+    const dockProgress = p.total_files > 0
+      ? (Number(p.copied_files || 0) + Number(p.skipped_files || 0)) / p.total_files
+      : 0;
+    updateDockProgress(dockActive, dockProgress);
     const usb2 = (job.driveLinks || []).filter((link) => link.warning);
     el.linkWarning.textContent = usb2.map((link) => `${link.destination}: ${link.warning}`).join(" · ");
     el.linkWarning.classList.toggle("hidden", !usb2.length);
@@ -1168,6 +1211,30 @@
     if (live[0]) { el.run.disabled = true; el.cancel.disabled = false; }
     pollTimer = setInterval(pollJob, live[0] ? 400 : 1500);
     await pollJob();
+  }
+
+  /** A job started somewhere else (the API, another window): show it at once instead of waiting for a reload. */
+  async function attachStarted(id) {
+    if (!DitAttach.shouldAttachStarted({ id, starting, pollTimer })) return;
+    activeJobId = id;
+    showingFinishedJob = false;
+    resetProgress();
+    el.run.disabled = true;
+    el.cancel.disabled = false;
+    pollTimer = setInterval(pollJob, 400);
+    await pollJob();
+  }
+
+  /** The server pushes job-started and job-finished here. The page keeps working with polling if the stream is unavailable. */
+  function listenForJobs() {
+    if (typeof EventSource === "undefined") return;
+    const source = new EventSource("/api/events");
+    source.addEventListener("job-started", (e) => {
+      let data = null;
+      try { data = JSON.parse(e.data); } catch { return; }
+      attachStarted(data && data.id);
+    });
+    source.addEventListener("job-finished", () => { if (pollTimer) pollJob(); });
   }
 
   async function startJob() {
@@ -1393,6 +1460,7 @@
   setInterval(refreshHealth, 10000); // leak-ok: lives as long as the page
   setInterval(tickAge, 1000); // leak-ok: lives as long as the page
   attachRunning();
+  listenForJobs();
   loadHistory();
   setInterval(attachRunning, 2000); // leak-ok: lives as long as the page
   loadVolumes().catch(() => {});

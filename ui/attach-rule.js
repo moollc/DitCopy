@@ -17,5 +17,15 @@
     if (!live[0] && activeJobId === job.id) return null;
     return { job, live: !!live[0], otherRunning: live.length - (live[0] ? 1 : 0) };
   }
-  return { pickAttach };
+
+  /**
+   * A job-started event arrived on the live stream. True when the page should attach to that job now: it is not the page's own
+   * start in progress (that attaches itself), it is not already being polled, and the page is not busy watching a different live job.
+   */
+  function shouldAttachStarted({ id, starting, pollTimer }) {
+    if (!id || starting) return false;
+    if (pollTimer) return false; // already watching a live job, either this one or another that is still running
+    return true; // an idle page, or one showing a finished job, gives way to the new job
+  }
+  return { pickAttach, shouldAttachStarted };
 });

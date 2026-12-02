@@ -1145,6 +1145,37 @@ function releaseFinished(job) {
   jobEvents.pruneOldest(jobs, JOBS_IN_MEMORY, (j) => ["running", "queued", "pausing", "stopping"].includes(j.status));
 }
 
+// ── Live events ──────────────────────────────────────────────────────────
+/** Open pages listening on /api/events. A page is dropped the moment its connection closes; nothing is kept for pages that left. */
+const eventClients = new Set();
+const EVENT_HEARTBEAT_MS = 15000;
+
+/** Tell every open page that a job started or ended. The page then fetches the job itself, so only the id and status travel. */
+function broadcastJobEvent(type, job) {
+  if (!eventClients.size) return;
+  const frame = `event: ${type}\ndata: ${JSON.stringify({ id: job.id, status: job.status })}\n\n`;
+  for (const client of eventClients) {
+    try { client.write(frame); } catch { eventClients.delete(client); }
+  }
+}
+
+function serveEvents(req, res) {
+  res.writeHead(200, {
+    "Content-Type": "text/event-stream; charset=utf-8",
+    "Cache-Control": "no-cache, no-transform",
+    Connection: "keep-alive",
+    "X-Accel-Buffering": "no",
+  });
+  res.write("retry: 2000\n: connected\n\n");
+  eventClients.add(res);
+  // A comment line every few seconds keeps idle proxies and the browser from dropping a quiet connection.
+  const beat = setInterval(() => { try { res.write(": keep-alive\n\n"); } catch { /* the close handler below cleans up */ } }, EVENT_HEARTBEAT_MS);
+  beat.unref();
+  const leave = () => { clearInterval(beat); eventClients.delete(res); };
+  req.on("close", leave);
+  res.on("close", leave);
+}
+
 function writeFinishedLog(job) {
   if (["cancelled", "error"].includes(job.status) && job.resumeFrom) {
     const previous = jobs.get(job.resumeFrom);
@@ -1163,6 +1194,7 @@ function writeFinishedLog(job) {
     driveLinks: job.driveLinks, speedSamples: job.speedSamples, speedTestResults: job.speedTestResults,
   });
   releaseFinished(job);
+  broadcastJobEvent("job-finished", job);
 }
 
 function sanitizeJobName(name) {
@@ -1238,6 +1270,7 @@ function createJobFromFields(fields) {
   };
   jobs.set(id, job);
   job.completion = startEngineJob(job);
+  broadcastJobEvent("job-started", job);
   return job;
 }
 
@@ -1528,6 +1561,10 @@ async function handleApi(req, res, pathname, searchParams) {
         reports: j.reports,
       }));
     return json(res, 200, { history: list });
+  }
+
+  if (req.method === "GET" && pathname === "/api/events") {
+    return serveEvents(req, res);
   }
 
   if (req.method === "GET" && pathname === "/api/jobs") {
