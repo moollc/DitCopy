@@ -204,4 +204,4 @@ The app is signed ad hoc, so on another Mac the first launch needs right click, 
 
 ## License
 
-MIT. See `LICENSE`.
+GNU GPL v3.0. See `LICENSE` and `NOTICE`.
