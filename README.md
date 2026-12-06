@@ -1,4 +1,6 @@
-# DitCopy
+<p align="center"><img src="app/icons/ditcopy-512.png" alt="DitCopy" width="160"></p>
+
+<h1 align="center">DitCopy</h1>
 
 DIT copy tool for macOS, Linux and Windows: recursive multi destination copy with hash verify, filters, cascade, MHL seals, and HTML and text reports.
 
@@ -8,10 +10,10 @@ Nothing else needs to be installed. Node and the copy engine are inside.
 
 | System | Download | Then |
 |---|---|---|
-| Mac with Apple Silicon (M1 or newer) | [DitCopy-0.1.1-macos-arm64.dmg](https://github.com/moollc/DitCopy/releases/download/v0.1.1/DitCopy-0.1.1-macos-arm64.dmg) | Open it, drag DitCopy to Applications, open DitCopy. The first time, right click it and choose Open, then Open again. |
-| Mac with an Intel processor | [DitCopy-0.1.1-macos-x64.dmg](https://github.com/moollc/DitCopy/releases/download/v0.1.1/DitCopy-0.1.1-macos-x64.dmg) | The same steps as above. Not sure which Mac you have? Apple menu, About This Mac: "Chip" means Apple Silicon, "Processor" means Intel. |
-| Windows | [DitCopy-0.1.1-windows-x64-setup.exe](https://github.com/moollc/DitCopy/releases/download/v0.1.1/DitCopy-0.1.1-windows-x64-setup.exe) | Run it. It installs for you without an administrator prompt. If Windows SmartScreen appears, choose More info, then Run anyway. Start DitCopy from the Start menu. |
-| Linux (Ubuntu 22.04 or newer, Debian, Mint) | [DitCopy-0.1.1-linux-x64.deb](https://github.com/moollc/DitCopy/releases/download/v0.1.1/DitCopy-0.1.1-linux-x64.deb) | Open it with your software installer, or run `sudo dpkg -i DitCopy-0.1.1-linux-x64.deb`. Start DitCopy from the applications menu, or run `ditcopy`. |
+| Mac with Apple Silicon (M1 or newer) | [DitCopy-0.1.3-macos-arm64.dmg](https://github.com/moollc/DitCopy/releases/download/v0.1.3/DitCopy-0.1.3-macos-arm64.dmg) | Open it, drag DitCopy to Applications, open DitCopy. The first time, right click it and choose Open, then Open again. |
+| Mac with an Intel processor | [DitCopy-0.1.3-macos-x64.dmg](https://github.com/moollc/DitCopy/releases/download/v0.1.3/DitCopy-0.1.3-macos-x64.dmg) | The same steps as above. Not sure which Mac you have? Apple menu, About This Mac: "Chip" means Apple Silicon, "Processor" means Intel. |
+| Windows | [DitCopy-0.1.3-windows-x64-setup.exe](https://github.com/moollc/DitCopy/releases/download/v0.1.3/DitCopy-0.1.3-windows-x64-setup.exe) | Run it. It installs for you without an administrator prompt. If Windows SmartScreen appears, choose More info, then Run anyway. Start DitCopy from the Start menu. |
+| Linux (Ubuntu 22.04 or newer, Debian, Mint) | [DitCopy-0.1.3-linux-x64.deb](https://github.com/moollc/DitCopy/releases/download/v0.1.3/DitCopy-0.1.3-linux-x64.deb) | Open it with your software installer, or run `sudo dpkg -i DitCopy-0.1.3-linux-x64.deb`. Start DitCopy from the applications menu, or run `ditcopy`. |
 
 All files and the portable archives (unpack and run `start.command`, `start.sh` or `start.bat`) are on the [releases page](https://github.com/moollc/DitCopy/releases/latest). The apps are not signed yet, which is why macOS and Windows ask once. Windows and Linux on ARM processors are not built yet.
 
