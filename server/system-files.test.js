@@ -56,19 +56,23 @@ test("system files are skipped by default and copied when the option is off", { 
     fs.mkdirSync(path.join(src, "CLIP"), { recursive: true });
     fs.mkdirSync(path.join(src, ".Spotlight-V100"));
     fs.mkdirSync(path.join(src, ".Trashes"));
+    fs.mkdirSync(path.join(src, ".fseventsd"));
+    fs.mkdirSync(path.join(src, ".TemporaryItems"));
     fs.writeFileSync(path.join(src, "CLIP", "one.mxf"), "video");
     fs.writeFileSync(path.join(src, "CLIP", "._one.mxf"), "apple double");
     fs.writeFileSync(path.join(src, ".DS_Store"), "x");
     fs.writeFileSync(path.join(src, ".Spotlight-V100", "store.db"), "x");
     fs.writeFileSync(path.join(src, ".Trashes", "junk"), "x");
+    fs.writeFileSync(path.join(src, ".fseventsd", "events"), "x");
+    fs.writeFileSync(path.join(src, ".TemporaryItems", "temp"), "x");
     fs.writeFileSync(path.join(src, "Thumbs.db"), "x");
     assert.equal(run("start").status, 0);
     await copy(port, src, path.join(work, "kept-clean"));
     assert.deepEqual(names(path.join(work, "kept-clean", "card")).filter((n) => !n.includes("/") || n.endsWith(".mxf")), ["CLIP", "CLIP/one.mxf"], "only the real clip is copied");
-    assert.deepEqual(names(path.join(work, "kept-clean")).filter((n) => /DS_Store|Spotlight|Trashes|Thumbs|\._/.test(n)), []);
+    assert.deepEqual(names(path.join(work, "kept-clean")).filter((n) => /DS_Store|Spotlight|Trashes|fseventsd|TemporaryItems|Thumbs|\._/.test(n)), []);
     await copy(port, src, path.join(work, "everything"), { skipSystemFiles: false });
     const all = names(path.join(work, "everything"));
-    for (const must of ["card/.DS_Store", "card/CLIP/._one.mxf", "card/.Spotlight-V100/store.db", "card/Thumbs.db"]) assert.ok(all.includes(must), `${must} is copied when skipping is off`);
+    for (const must of ["card/.DS_Store", "card/CLIP/._one.mxf", "card/.Spotlight-V100/store.db", "card/.fseventsd/events", "card/.TemporaryItems/temp", "card/Thumbs.db"]) assert.ok(all.includes(must), `${must} is copied when skipping is off`);
     // the new routes refuse what they should
     assert.equal((await request(port, "POST", "/api/reveal", { jobId: "nope", path: work })).status, 400);
     assert.equal((await request(port, "POST", "/api/folders", { path: work, name: "x", root: work, identity: "nope" })).status, 400);

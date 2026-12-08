@@ -46,6 +46,7 @@ function parseDiskInfo(xml, mountPoint) {
   return {
     deviceIdentifier,
     wholeDisk,
+    uuid: plistValue(xml, "VolumeUUID") || plistValue(xml, "DiskUUID") || null,
     mountPoint: plistValue(xml, "MountPoint") || mountPoint,
     volumeName: plistValue(xml, "VolumeName") || path.basename(mountPoint),
   };

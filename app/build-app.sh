@@ -19,7 +19,7 @@ cd "$(dirname "$0")"
 ROOT="$(cd .. && pwd)"
 [[ -n "$OUT" ]] || OUT="$(pwd)"
 APP="$OUT/DitCopy.app"
-rm -rf "$APP" 2>/dev/null || true
+if [[ -e "$APP" ]]; then echo "Output already exists: $APP" >&2; exit 1; fi
 VERSION="0.1"
 if [[ -n "$BUNDLE" ]]; then VERSION="$(sed -n 's/.*"version": *"\([^"]*\)".*/\1/p' "$BUNDLE/bundle.json" | head -1)"; fi
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"

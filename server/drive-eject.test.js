@@ -23,12 +23,18 @@ const info = `<?xml version="1.0"?><plist><dict>
 test("drive parsers retain mount paths with spaces and identify sibling volumes", () => {
   assert.equal(parseDfMount("Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/disk7s1 200000 100 199900 1% /tmp/ditcopy-test-b4p2/drive"), "/tmp/ditcopy-test-b4p2/drive");
   assert.deepEqual(parseDiskInfo(info, "/tmp/ditcopy-test-b4p2/drive"), {
-    deviceIdentifier: "disk7s1", wholeDisk: "disk7", mountPoint: "/tmp/ditcopy-test-b4p2/drive", volumeName: "DitCopy Test",
+    deviceIdentifier: "disk7s1", wholeDisk: "disk7", uuid: null, mountPoint: "/tmp/ditcopy-test-b4p2/drive", volumeName: "DitCopy Test",
   });
   assert.deepEqual(parseMounts("/dev/disk7s1 on /tmp/ditcopy-test-b4p2/drive (hfs, local, nodev)\n/dev/disk8s1 on /Volumes/Other (apfs, local)"), [
     { device: "/dev/disk7s1", mountPoint: "/tmp/ditcopy-test-b4p2/drive", wholeDisk: "disk7" },
     { device: "/dev/disk8s1", mountPoint: "/Volumes/Other", wholeDisk: "disk8" },
   ]);
+});
+
+test("disk info prefers the volume UUID and falls back to DiskUUID", () => {
+  const both = info.replace("</dict>", "<key>VolumeUUID</key><string>VOLUME-1</string><key>DiskUUID</key><string>DISK-1</string></dict>");
+  assert.equal(parseDiskInfo(both, "/x").uuid, "VOLUME-1");
+  assert.equal(parseDiskInfo(both.replace("<key>VolumeUUID</key><string>VOLUME-1</string>", ""), "/x").uuid, "DISK-1");
 });
 
 test("lsof process records name, pid and open file paths for a useful busy reason", () => {

@@ -66,7 +66,9 @@ async function main() {
   fs.writeFileSync(path.join(src, "a.txt"), "camera data\n");
   fs.writeFileSync(path.join(src, "CLIP", "one.mxf"), crypto.randomBytes(3 * 1024 * 1024));
   fs.writeFileSync(path.join(src, "CLIP", "nested", "two.mxf"), crypto.randomBytes(1024 * 1024 + 17));
-  const port = await freePort();
+  const requested = process.env.DITCOPY_PORT;
+  const port = requested ? Number(requested) : await freePort();
+  if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error("DITCOPY_PORT must be a valid port");
   const home = path.join(work, "home");
   fs.mkdirSync(home, { recursive: true });
   const env = { ...cleanEnv(home), DITCOPY_PORT: String(port), OPEN_BROWSER: "0" };

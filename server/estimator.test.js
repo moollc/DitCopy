@@ -200,3 +200,32 @@ test("resume ETA prices revalidation and adds copy work only after a checkpoint 
   assert.equal(fallback.remainingByPhase.copying, bytesPerFile);
   assert.equal(fallback.remainingByPhase.verifying_destination, bytesPerFile);
 });
+
+test("alternating copy and verify use both measured rates for one stable total ETA", () => {
+  const plan = { ...start(100000, 100000), work_copy_files: 1, work_verify_files: 1 };
+  const events = [plan], current = job(events);
+  const timing = (bytes, elapsedMs) => ({ bytes: bytes * M, files: 0, elapsedMs, largeBytes: bytes * M, largeFiles: 0, largeElapsedMs: elapsedMs });
+  const sample = (phase, elapsedMonotonicMs, copy, verify) => {
+    events.push({ type: "progress", phase, elapsedMonotonicMs, workTimingByPhase: { copying: timing(...copy), verifying_destination: timing(...verify) } });
+    return estimate(current);
+  };
+  sample("copying", 12000, [2000, 12000], [2000, 12000]);
+  const first = sample("copying", 22000, [3000, 22000], [2500, 22000]);
+  const second = sample("verifying_destination", 32000, [3000, 22000], [3000, 32000]);
+  assert.equal(first.status, "range"); assert.equal(second.status, "range");
+  assert.equal(first.phaseRatesBps.copying, 100 * M); assert.equal(first.phaseRatesBps.verifying_destination, 50 * M);
+  assert(second.rangeSeconds.high <= first.rangeSeconds.high);
+  assert(second.rangeSeconds.low > first.rangeSeconds.low * 0.9);
+});
+
+test("verify-off jobs need only a measured copy rate", () => {
+  const events = [{ ...start(100000, 0), work_copy_files: 1, work_verify_files: 0 }];
+  const running = job(events);
+  for (const [t, amount] of [[12000, 2000], [22000, 3000]]) {
+    events.push({ type: "progress", phase: "copying", elapsedMonotonicMs: t,
+      workTimingByPhase: { copying: { bytes: amount * M, elapsedMs: t, largeBytes: amount * M, largeElapsedMs: t } } });
+  }
+  const eta = estimate(running);
+  assert.equal(eta.status, "range"); assert.equal(eta.remainingByPhase.verifying_destination, 0);
+  assert.equal(eta.phaseRatesBps.copying, 100 * M);
+});

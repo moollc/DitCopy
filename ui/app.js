@@ -98,6 +98,8 @@
   const presetsByName = new Map();
   const driveResults = new Map();
   const driveBlockers = new Map(); // drive key to what holds it, kept across the 15 s refresh
+  const driveRows = new Map(); // replaced whenever the drive list refreshes
+  const mountedDisks = new Map(); // replaced whenever the drive list refreshes
   let pendingConfirmResolve = null;
   let driveRefreshTimer = null;
   let driveRefreshSequence = 0;
@@ -623,9 +625,48 @@
     return box;
   }
 
+  function driveKey(drive) {
+    const base = drive.wholeDisk || drive.path || drive.mountPoint || "";
+    return drive.uuid && drive.wholeDisk ? `${base}:${String(drive.uuid).toLowerCase()}` : base;
+  }
+
+  function addSafeDriveRow(key, saved) {
+    el.driveActions.querySelector(".empty")?.remove();
+    const li = document.createElement("li");
+    const description = document.createElement("span");
+    description.className = "drive-description";
+    description.textContent = `${saved.drive.volumeName} · ${saved.drive.mountPoint} · ${saved.drive.wholeDisk}`;
+    const result = document.createElement("span");
+    result.className = "drive-result safe";
+    result.textContent = saved.text;
+    result.setAttribute("role", "status");
+    li.appendChild(description);
+    li.appendChild(result);
+    el.driveActions.appendChild(li);
+    driveRows.set(key, { result });
+  }
+
   function renderDriveActions(drives, unsupported = "") {
+    const current = new Set(drives.map(driveKey));
+    const mountedUuids = new Set(drives.filter((d) => d.uuid).map((d) => String(d.uuid).toLowerCase()));
+    const now = Date.now();
+    mountedDisks.clear();
+    for (const drive of drives) if (drive.wholeDisk) mountedDisks.set(drive.wholeDisk, driveKey(drive));
+    for (const [key, saved] of driveResults) {
+      // Keep a confirmed eject visible after it disappears, but never transfer it to a mounted card or let rows pile up.
+      if (saved.state === "safe") {
+        const savedUuid = saved.drive?.uuid ? String(saved.drive.uuid).toLowerCase() : "";
+        const expired = saved.savedAt && now - saved.savedAt > 60000;
+        if (mountedDisks.has(saved.drive?.wholeDisk) || (savedUuid && mountedUuids.has(savedUuid)) || current.has(key) || expired) {
+          driveResults.delete(key);
+        }
+      } else if (!current.has(key)) driveResults.delete(key);
+    }
+    for (const key of driveBlockers.keys()) if (!current.has(key)) driveBlockers.delete(key);
+    driveRows.clear();
     el.driveActions.innerHTML = "";
-    if (!drives.length) {
+    const confirmed = [...driveResults].filter(([, saved]) => saved.state === "safe");
+    if (!drives.length && !confirmed.length) {
       const li = document.createElement("li");
       li.className = "empty";
       li.textContent = unsupported || "No external drives are mounted.";
@@ -633,7 +674,7 @@
       return;
     }
     for (const drive of drives) {
-      const key = drive.wholeDisk || drive.path;
+      const key = driveKey(drive);
       const li = document.createElement("li");
       const description = document.createElement("span");
       description.className = "drive-description";
@@ -656,10 +697,12 @@
       }
       result.setAttribute("role", "status");
       li.appendChild(result);
+      driveRows.set(key, { li, result, button: null });
       if (drive.wholeDisk) {
         const button = document.createElement("button");
         button.type = "button";
         button.className = "danger drive-eject";
+        driveRows.get(key).button = button;
         // "Stop and eject" only when a copy is running. Otherwise this unmounts the drive so it is safe to unplug.
         const verb = isLocked() ? "Stop and eject" : "Eject";
         button.textContent = verb;
@@ -679,23 +722,34 @@
               headers: { "Content-Type": "application/json" },
               body: JSON.stringify({ path: drive.mountPoint, resolve }),
             });
-            driveResults.set(key, { state: "safe", text: response.drive?.message || "Safe to unplug" });
+            // The server confirms the unmount. A replacement with a different UUID must not inherit it.
+            const mountedKey = mountedDisks.get(drive.wholeDisk);
+            if (mountedKey && mountedKey !== key) {
+              driveResults.delete(key);
+              if (response.jobId) await pollJob();
+              return;
+            }
+            const safe = { state: "safe", text: response.drive?.message || "Safe to unplug", drive, savedAt: Date.now() };
+            driveResults.set(key, safe);
             driveBlockers.delete(key);
             li.querySelector(".drive-blockers")?.remove();
-            result.textContent = response.drive?.message || "Safe to unplug";
-            result.className = "drive-result safe";
-            button.disabled = true;
+            if (!driveRows.has(key)) addSafeDriveRow(key, safe);
+            const row = driveRows.get(key);
+            row.result.textContent = safe.text;
+            row.result.className = "drive-result safe";
+            if (row.button) row.button.disabled = true;
             if (response.jobId) await pollJob();
           } catch (e) {
             const failure = `Could not eject: ${e.message}`;
             driveResults.set(key, { state: "failed", text: failure });
-            result.textContent = failure;
-            result.className = "drive-result failed";
-            button.disabled = false;
+            const row = driveRows.get(key) || { li, result, button };
+            row.result.textContent = failure;
+            row.result.className = "drive-result failed";
+            if (row.button) row.button.disabled = false;
             if (e.data?.blockers?.length) {
               driveBlockers.set(key, { blockers: e.data.blockers, forceAllowed: !!e.data.forceAllowed });
-              li.querySelector(".drive-blockers")?.remove();
-              li.appendChild(buildBlockersBox(driveBlockers.get(key), attempt));
+              row.li?.querySelector(".drive-blockers")?.remove();
+              row.li?.appendChild(buildBlockersBox(driveBlockers.get(key), attempt));
             }
           }
         };
@@ -705,6 +759,7 @@
       }
       el.driveActions.appendChild(li);
     }
+    for (const [key, saved] of confirmed) addSafeDriveRow(key, saved);
   }
 
   async function loadDriveTargets() {

@@ -57,16 +57,11 @@
     if (!est) return { text: "—", note: "" };
     const currentNote = est.phase && PHASE_NAMES[est.phase] ? `now: ${PHASE_NAMES[est.phase]}` : "";
     const phases = est.phaseEstimates || {};
-    const current = phases[est.phase];
     const remaining = ["copying", "verifying_destination"]
       .filter((phase) => phases[phase])
       .map((phase) => remainingPhaseText(phase, phases[phase]));
     const breakdown = remaining.length ? `Remaining · ${remaining.join(" · ")}` : "";
     const note = [currentNote, breakdown].filter(Boolean).join(" · ");
-    // A phase can have a range while the whole job is still learning another phase's rate.
-    if (["range", "learning"].includes(est.status) && current?.rangeSeconds && ETA_PHASE_NAMES[est.phase]) {
-      return { text: remainingPhaseText(est.phase, current), note: breakdown };
-    }
     switch (est.status) {
       case "range": {
         const r = est.rangeSeconds;
@@ -75,7 +70,7 @@
       }
       case "learning":
       case "waiting":
-        return { text: friendly(est.label), note: est.status === "learning" ? note : "" };
+        return { text: friendly(est.label) || (est.status === "learning" ? "Learning" : "Waiting"), note: est.status === "learning" ? note : "" };
       case "finishing":
         return { text: "Finishing", note: "" };
       case "complete":

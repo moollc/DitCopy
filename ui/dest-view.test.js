@@ -53,11 +53,17 @@ const copyAndVerify = {
   },
 };
 
-test("the current copy or verify range leads, with both remaining times in the note", () => {
-  const note = "Remaining · Copy 25–35 sec · Verify 60–85 sec";
-  assert.deepStrictEqual(V.etaView(job({ estimate: copyAndVerify })), { text: "Copy 25–35 sec", note });
+test("the combined ETA stays stable across alternating copy and verify phases", () => {
+  const breakdown = "Remaining · Copy 25–35 sec · Verify 60–85 sec";
+  assert.deepStrictEqual(V.etaView(job({ estimate: copyAndVerify })), { text: "2–3 min", note: `now: copying · ${breakdown}` });
   const estimate = { ...copyAndVerify, phase: "verifying_destination" };
-  assert.deepStrictEqual(V.etaView(job({ estimate })), { text: "Verify 60–85 sec", note });
+  assert.deepStrictEqual(V.etaView(job({ estimate })), { text: "2–3 min", note: `now: verify · ${breakdown}` });
+});
+
+test("verify-off estimates show the combined copy-only range", () => {
+  const estimate = { status: "range", phase: "copying", rangeSeconds: { low: 25, high: 35 },
+    phaseEstimates: { copying: { seconds: 30, rangeSeconds: { low: 25, high: 35 } } } };
+  assert.deepStrictEqual(V.etaView(job({ estimate })), { text: "25–35 sec", note: "now: copying · Remaining · Copy 25–35 sec" });
 });
 
 test("phase ETA distinguishes unmeasured, finished and suspended work", () => {
@@ -68,7 +74,7 @@ test("phase ETA distinguishes unmeasured, finished and suspended work", () => {
     phaseEstimates: { ...copyAndVerify.phaseEstimates, verifying_destination: { seconds: null, rangeSeconds: null } },
   };
   assert.deepStrictEqual(V.etaView(job({ estimate: learning })), {
-    text: "Copy 25–35 sec", note: "Remaining · Copy 25–35 sec · Verify learning",
+    text: "Learning", note: "now: copying · Remaining · Copy 25–35 sec · Verify learning",
   });
   const verifying = {
     ...copyAndVerify,
@@ -76,7 +82,7 @@ test("phase ETA distinguishes unmeasured, finished and suspended work", () => {
     phaseEstimates: { ...copyAndVerify.phaseEstimates, copying: { seconds: 0, rangeSeconds: null } },
   };
   assert.deepStrictEqual(V.etaView(job({ estimate: verifying })), {
-    text: "Verify 60–85 sec", note: "Remaining · Copy 0 sec · Verify 60–85 sec",
+    text: "2–3 min", note: "now: verify · Remaining · Copy 0 sec · Verify 60–85 sec",
   });
   for (const [status, label, text] of [
     ["waiting", "Waiting for device progress; estimate suspended", "Waiting for device progress; estimate suspended"],

@@ -5,6 +5,7 @@
 //   node ditcopy.js stop                stop the background server
 //   node ditcopy.js status              say whether it is running
 //   node ditcopy.js open                open the page in the browser
+//   node ditcopy.js wait <job-id>       wait for a verified copy using server events
 // DITCOPY_PORT changes the port. DITCOPY_ENGINE points at an engine program built elsewhere.
 // OPEN_BROWSER=0 does not open the page. DITCOPY_NOTIFY_COMMAND names a program that is run with a one line result,
 // for example `say` on macOS, if you want to hear when start finishes.
@@ -179,13 +180,69 @@ async function status() {
   return up ? 0 : 1;
 }
 
+// Wait for a job without polling. The second read closes the race between the first read and SSE subscription.
+async function waitForJob(port, id) {
+  if (!id) { console.error("Usage: node ditcopy.js wait <job-id>"); return 2; }
+  const route = `/api/jobs/${encodeURIComponent(id)}`;
+  const terminal = (job) => job && ["done", "done_with_errors", "error", "failed", "cancelled", "stopped", "incomplete"].includes(job.status);
+  const report = (job) => {
+    const destinations = job.destination_results || job.progress?.destination_states || [];
+    const ok = job.status === "done" && job.verify !== false && job.summary?.errors === 0 &&
+      destinations.length > 0 && destinations.every((d) => d.status === "verified");
+    console.log(ok ? `${id}: verified` : `${id}: ${job.status || "unknown"} (not verified)`);
+    return ok ? 0 : 1;
+  };
+  const first = await getJson(port, route);
+  if (!first || !first.id) { console.error(`Cannot find job ${id} or reach DitCopy on port ${port}`); return 1; }
+  if (terminal(first)) return report(first);
+  console.log(`${id}: waiting for completion`);
+  return new Promise((resolve) => {
+    let finished = false;
+    let response;
+    const finish = (code) => {
+      if (finished) return;
+      finished = true;
+      response?.destroy();
+      req.destroy();
+      resolve(code);
+    };
+    const check = async () => {
+      const job = await getJson(port, route);
+      if (finished) return;
+      if (!job || !job.id) { console.error(`Could not read job ${id}`); finish(1); }
+      else if (terminal(job)) finish(report(job));
+    };
+    const req = http.get({ host: "127.0.0.1", port, path: "/api/events", headers: { Accept: "text/event-stream" } }, (res) => {
+      response = res;
+      if (res.statusCode !== 200) { console.error(`Event stream returned ${res.statusCode}`); finish(1); return; }
+      let buffer = "";
+      res.setEncoding("utf8");
+      res.on("data", (chunk) => {
+        buffer += chunk.replace(/\r/g, "");
+        let end;
+        while ((end = buffer.indexOf("\n\n")) !== -1) {
+          const event = buffer.slice(0, end); buffer = buffer.slice(end + 2);
+          if (!/^event: job-finished$/m.test(event)) continue;
+          const line = event.split("\n").find((part) => part.startsWith("data:"));
+          try { if (line && JSON.parse(line.slice(5)).id === id) void check(); } catch { /* malformed event */ }
+        }
+      });
+      res.on("end", () => { if (!finished) { console.error("Event stream closed before the job finished"); finish(1); } });
+      res.on("error", () => { if (!finished) { console.error("Event stream failed"); finish(1); } });
+      void check();
+    });
+    req.on("error", () => { if (!finished) { console.error("Could not connect to the event stream"); finish(1); } });
+  });
+}
+
 async function main(argv) {
   const [cmd = "start", ...rest] = argv;
   if (cmd === "start") return start(rest);
   if (cmd === "stop") return stop();
   if (cmd === "status") return status();
+  if (cmd === "wait") return waitForJob(parsePort(process.env.DITCOPY_PORT), rest[0]);
   if (cmd === "open") { openPage(`http://127.0.0.1:${parsePort(process.env.DITCOPY_PORT)}`); return 0; }
-  console.error("Usage: node ditcopy.js start|stop|status|open");
+  console.error("Usage: node ditcopy.js start|stop|status|open|wait <job-id>");
   return 2;
 }
 
